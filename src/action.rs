@@ -23,10 +23,8 @@ pub fn run(action: &Action) {
     match action {
         Action::LaunchDesktop { path } => launch_desktop(path),
         Action::FocusWindow { address } => {
-            let _ = detach(
-                "hyprctl",
-                &["dispatch", "focuswindow", &format!("address:{address}")],
-            );
+            let spec = format!("focuswindow address:{address}");
+            std::thread::spawn(move || crate::hypr::dispatch(&spec));
         }
         Action::Copy(text) => copy_text(text),
         Action::Paste(text) => paste_text(text),

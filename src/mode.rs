@@ -32,13 +32,6 @@ impl Mode {
         {
             return (Mode::Files, rest);
         }
-        if q.eq_ignore_ascii_case("file")
-            || q.eq_ignore_ascii_case("files")
-            || q.eq_ignore_ascii_case("find")
-            || q.eq_ignore_ascii_case("fs")
-        {
-            return (Mode::Files, String::new());
-        }
         if let Some(rest) = strip_kw(q, &["win ", "windows"]) {
             return (Mode::Windows, rest);
         }
@@ -81,14 +74,8 @@ impl Mode {
         if let Some(rest) = strip_kw(q, &["calc "]) {
             return (Mode::Calc, rest);
         }
-        if q.eq_ignore_ascii_case("emoji") || q.eq_ignore_ascii_case("emojis") {
-            return (Mode::Emoji, String::new());
-        }
         if let Some(rest) = strip_kw(q, &["emoji ", "emojis "]) {
             return (Mode::Emoji, rest);
-        }
-        if q.eq_ignore_ascii_case("gif") || q.eq_ignore_ascii_case("gifs") {
-            return (Mode::Gif, String::new());
         }
         if let Some(rest) = strip_kw(q, &["gif ", "gifs "]) {
             return (Mode::Gif, rest);
@@ -207,9 +194,6 @@ impl Mode {
 
 fn strip_content(query: &str) -> Option<String> {
     let lower = query.to_ascii_lowercase();
-    if lower == "content" {
-        return Some(String::new());
-    }
     if lower.starts_with("content:") {
         return Some(query["content:".len()..].trim_start().to_string());
     }
@@ -219,15 +203,17 @@ fn strip_content(query: &str) -> Option<String> {
     None
 }
 
+/// A mode keyword only switches modes when a space follows it (`clip foo`,
+/// `calc `). A bare word stays in root search, so typing `n` on the way to
+/// Neovim, `calc` on the way to Calculator, or `win` on the way to Windsurf
+/// never yanks the list into another mode mid-word. Every mode also has a
+/// root row (`Clipboard History`, `Calculator`, …) that Enter opens.
 fn strip_kw(query: &str, prefixes: &[&str]) -> Option<String> {
     let lower = query.to_ascii_lowercase();
     for prefix in prefixes {
-        if lower.starts_with(prefix) {
-            return Some(query[prefix.len()..].trim_start().to_string());
-        }
-        let bare = prefix.trim();
-        if lower == bare {
-            return Some(String::new());
+        let head = format!("{} ", prefix.trim());
+        if lower.starts_with(&head) {
+            return Some(query[head.len()..].trim_start().to_string());
         }
     }
     None
@@ -243,34 +229,34 @@ mod tests {
         assert_eq!(Mode::parse("CLIP foo"), (Mode::Clipboard, "foo".into()));
         assert_eq!(Mode::parse("; email"), (Mode::Snippets, "email".into()));
         assert_eq!(Mode::parse("firefox"), (Mode::Root, "firefox".into()));
-        assert_eq!(Mode::parse("windows"), (Mode::Windows, "".into()));
+        assert_eq!(Mode::parse("windows "), (Mode::Windows, "".into()));
         assert_eq!(Mode::parse("window manager").0, Mode::Root);
         assert_eq!(Mode::parse("? weather"), (Mode::Ask, "weather".into()));
         assert_eq!(Mode::parse("ask summarize this").0, Mode::Ask);
         assert_eq!(Mode::parse("note inbox").0, Mode::Notes);
-        assert_eq!(Mode::parse("settings").0, Mode::Settings);
+        assert_eq!(Mode::parse("settings ").0, Mode::Settings);
         assert_eq!(Mode::parse("store mcp").0, Mode::Store);
         assert_eq!(
             Mode::parse("file markdown"),
             (Mode::Files, "markdown".into())
         );
-        assert_eq!(Mode::parse("files"), (Mode::Files, "".into()));
+        assert_eq!(Mode::parse("files "), (Mode::Files, "".into()));
         assert_eq!(Mode::parse("f invoices").0, Mode::Files);
         assert_eq!(Mode::parse("firefox").0, Mode::Root);
         assert_eq!(Mode::parse("find notes.md").0, Mode::Files);
         assert_eq!(Mode::parse("link gh"), (Mode::Quicklink, "gh".into()));
-        assert_eq!(Mode::parse("links"), (Mode::Quicklink, "".into()));
+        assert_eq!(Mode::parse("links "), (Mode::Quicklink, "".into()));
         assert_eq!(Mode::parse("linkedin").0, Mode::Root);
-        assert_eq!(Mode::parse("calc"), (Mode::Calc, "".into()));
+        assert_eq!(Mode::parse("calc "), (Mode::Calc, "".into()));
         assert_eq!(Mode::parse("calc 2+2"), (Mode::Calc, "2+2".into()));
         assert_eq!(Mode::parse("="), (Mode::Calc, "".into()));
         assert_eq!(Mode::parse("= 20% of 80"), (Mode::Calc, "20% of 80".into()));
         assert_eq!(Mode::parse("calculator").0, Mode::Root);
         assert_eq!(Mode::parse("emoji smile"), (Mode::Emoji, "smile".into()));
-        assert_eq!(Mode::parse("emoji"), (Mode::Emoji, "".into()));
-        assert_eq!(Mode::parse("emojis"), (Mode::Emoji, "".into()));
+        assert_eq!(Mode::parse("emoji "), (Mode::Emoji, "".into()));
+        assert_eq!(Mode::parse("emojis "), (Mode::Emoji, "".into()));
         assert_eq!(Mode::parse("gif cats"), (Mode::Gif, "cats".into()));
-        assert_eq!(Mode::parse("gif"), (Mode::Gif, "".into()));
+        assert_eq!(Mode::parse("gif "), (Mode::Gif, "".into()));
         assert_eq!(
             Mode::parse("content invoices"),
             (Mode::Content, "invoices".into())
@@ -284,5 +270,68 @@ mod tests {
         assert_eq!(Mode::parse("translate es hola").0, Mode::Root);
         assert_eq!(Mode::parse("try firefox").0, Mode::Root);
         assert_eq!(Mode::parse("in:secret").0, Mode::Root);
+    }
+
+    #[test]
+    fn bare_mode_words_stay_in_root_search() {
+        // Each of these is also the start of an app name or an ordinary word.
+        for word in [
+            "n",
+            "ai",
+            "ask",
+            "set",
+            "settings",
+            "preferences",
+            "calc",
+            "win",
+            "windows",
+            "link",
+            "links",
+            "store",
+            "ext",
+            "clip",
+            "clipboard",
+            "cb",
+            "note",
+            "notes",
+            "find",
+            "file",
+            "files",
+            "fs",
+            "voice",
+            "dictate",
+            "emoji",
+            "gif",
+            "content",
+            "snippets",
+        ] {
+            assert_eq!(
+                Mode::parse(word).0,
+                Mode::Root,
+                "{word} must not switch modes"
+            );
+        }
+        // Typing the space still switches, which is what the UI's mode prefixes send.
+        for mode in [
+            Mode::Files,
+            Mode::Windows,
+            Mode::Clipboard,
+            Mode::Snippets,
+            Mode::Notes,
+            Mode::Ask,
+            Mode::Voice,
+            Mode::Settings,
+            Mode::Store,
+            Mode::Quicklink,
+            Mode::Calc,
+            Mode::Emoji,
+            Mode::Gif,
+            Mode::Content,
+        ] {
+            assert_eq!(Mode::parse(mode.prefix()).0, mode, "{:?}", mode.prefix());
+        }
+        assert_eq!(Mode::parse("?").0, Mode::Ask);
+        assert_eq!(Mode::parse(";").0, Mode::Snippets);
+        assert_eq!(Mode::parse("=").0, Mode::Calc);
     }
 }

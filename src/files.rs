@@ -188,6 +188,11 @@ pub fn type_alias_lenient(word: &str) -> Option<(&'static str, &'static [&'stati
         return Some(hit);
     }
     let key = normalize_type_word(word);
+    // Four-letter words are one edit from too many extensions (`down` →
+    // `mdown`, `pass` → `sass`); only longer words get typo tolerance.
+    if key.chars().count() < 5 {
+        return None;
+    }
     let candidates = type_words();
     let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     let (guess, _) = crate::intent::closest(&key, refs)?;

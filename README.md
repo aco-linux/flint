@@ -6,15 +6,18 @@ Flint 0.4 is a public, local-first release. It includes the launcher and product
 
 ![Flint](share/flint.png)
 
-Flint stays resident: the first launch keeps a daemon so clipboard history, notes, dictation, and Ask AI stay warm.
+Flint stays resident: the first launch keeps a daemon so clipboard history, notes, dictation, and Ask AI stay warm. On Wayland, clipboard history listens with `wl-paste --watch` (install `wl-clipboard`) so it records copies made in other apps, not only while Flint is focused.
 
 Flint opens as a normal desktop window. Under Hyprland it floats centered at
 980×400 on the first frame (`no_anim` so it does not tile large then shrink),
 then grows with the results (weather card, agenda, GIFs, web results, Ask
 transcript) up to about 980×900. It stays resizable, with a title bar; closing
-the window hides it while the resident process remains warm. Copy
-[`share/hyprland.conf`](share/hyprland.conf) for the compositor rules, or let
-Flint install the same float rule at daemon start.
+the window hides it while the resident process remains warm. Like Raycast, it
+also hides when another window takes focus (**Hide on focus loss**, `set:blur`).
+Flint installs its float rule at daemon start in whichever syntax your Hyprland
+speaks (Lua 0.55+, `windowrule` 0.53–0.54, or `windowrulev2`);
+[`share/hyprland.conf`](share/hyprland.conf) has all three if you prefer a
+static rule.
 
 ## Install
 
@@ -73,6 +76,12 @@ with the release ID `dev.flint.launcher` so the centered floating rule still app
 | `emoji` | Emoji | `:smile:` or a keyword; Enter pastes |
 | `content` / `content:` / `in:` | File contents | ripgrep; Files mode also accepts `content <q>` |
 
+A word prefix switches modes only once you type the space after it (`clip `,
+`calc `, `n `). The bare word stays in root search, so `n` on the way to
+Neovim or `calc` on the way to Calculator never flips the list into another
+mode; each mode also has a root row (`Clipboard History`, `Calculator`, …) that
+Enter opens. Symbol prefixes (`?`, `;`, `=`) switch immediately.
+
 Type `+keyword` in snippets to save the clipboard. Type `+title` in notes to create one. Prefix `>` to run a command, `$` to run it in a terminal.
 
 Root search is intent-aware, closer to Raycast than a fixed 12-row list:
@@ -82,8 +91,10 @@ Root search is intent-aware, closer to Raycast than a fixed 12-row list:
 - Ranking cares when you last used something, not just how many times. An app from yesterday beats one you hammered two years ago. Typing the start of a name is no longer 200× heavier than a habit.
 - After you pick a result for a query, Flint remembers it (`sl` → Slack). The next time that query (or a prefix of it) is typed, that item is row 0 — except a complete calc expression, which stays on top. With **Context-aware search** (default on), a pick while Firefox is focused is remembered for Firefox first, then for any app. **Clear learned choices** (keyword `forget`) drops that map.
 - Opening Flint snapshots the focused Hyprland window (class and title) before the launcher is shown. Layouts, quicklinks, and snippets may set an optional `app` field; matching the focused class boosts them. An empty query also offers Paste / Search / Ask on clipboard text copied in the last 10 seconds, and a file row when the focused editor title contains a real path. Turn this off with `set:context` or Settings.
-- Title matches beat subtitle and keyword hits. Kind labels (`APP`, `FILE`) are not searchable. Exact title > prefix > word/initials (`vsc`, `gc`) > keywords. Nucleo scores are divided by title length so long names do not inflate rank.
-- Ties break by last-used time, then title. Emoji stay out of ordinary app queries; type-words like `video` reserve the top rows for files; `weather` is live weather on the first frame, not ☔.
+- Title matches beat subtitle and keyword hits. Kind labels (`APP`, `FILE`) are not searchable. Exact title > prefix > word/initials (`vsc`, `yt` → YouTube, `gh` → GitHub, `pass` → 1Password, `office` → LibreOffice) > an exact keyword (`paint` → Pinta, `browser` → Firefox) > a run inside the title (`vim` → Neovim) > keyword prefix. Words split on spaces, camelCase, and digits. Nucleo scores are divided by title length so long names do not inflate rank.
+- Apps are searchable by their generic name (“Web Browser”, “Terminal”) and program name (`nvim`, `code`, `gimp`) as well as their title and keywords.
+- Guesses never outrank a real match. Emoji appear in root only for an exact emoji name, below apps (`fire` is Firefox, then 🔥); `:fire` or a pasted glyph puts them first. A PATH binary's “Run …” row sits below any app match. A misspelling guess (`wether` → weather) shows the card under real title matches, and a word your catalog already knows is never treated as a misspelling (`lock` stays Lock screen, not the clock; `fire` stays Firefox, not “files”).
+- Ties break by last-used time, then title. Type-words like `video` or `pdf` reserve the top rows for files unless an app's title matches the word (`code` → VS Code, `text` → Text Editor); `weather` is live weather on the first frame, not ☔.
 - Swapped letters count (`weahter` → weather). Missing letters still do (`wthr` → weather).
 - A result can *show* something: live weather, a photo or video thumb, a document snippet. That is not the same as an icon, a title, and Enter.
 - Misspellings are handled across apps, files, types, notes, and settings — not a fixed example list. `markdwon` still finds markdown, `readne` still finds `readme.md`, `firfox` still ranks Firefox if that app is installed.
@@ -94,11 +105,11 @@ Root search is intent-aware, closer to Raycast than a fixed 12-row list:
 - Calculator, unit conversion (`10 km to mi`, `32f`), hex and `rgb()` colors (`#ff5a1f`, `rgb(255, 90, 31)`), PATH binaries, and well-known folders (`Downloads`, `Documents`) appear as instant answers. The result is right-aligned on the row; Enter copies calc/convert/color without closing Flint.
 - `?` / `ask` / a question in root streams the first ~120 characters of the model reply onto the Ask row (250 ms after you pause). Enter still opens the transcript. Changing the query cancels the stream.
 - Web results (DuckDuckGo HTML, 300 ms debounce, cap 6) appear on a Web intent, a trailing `?`, or a three-word query with no title-prefix app hit. Instant Answers prepend when present. A browser row is last. Single-token app names never fetch. Settings: **Web search** / `set:web` / `web.provider` (`ddg-html`, `instant`, `off`).
-- Emoji by name or `:shortcode:` (`smile`, `:fire:`). Time in a city (`time in tokyo`) or a difference (`nyc vs london`) uses a static offset table, not DST.
+- Emoji by `:shortcode:` (`:fire:`), or in `emoji ` mode by name (`emoji smile`). Time in a city (`time in tokyo`) or a difference (`nyc vs london`) uses a static offset table, not DST.
 - `tr fr hello`, `translate es …`, `en:de thanks`, and `define widget` are Ask AI prompts (output only the translation or definition).
 - `content:needle` or `in:needle` searches file contents with ripgrep (`--max-count 1` over home and extra folders). Typing an app name never starts ripgrep or OCR.
 - Pick color if `hyprpicker` / `wl-color-picker` is installed. OCR and QR on an image (Ctrl+K) or a clipboard PNG if `tesseract` / `zbarimg` are on PATH.
-- Date and percent math too: `today + 7d`, `100 days from now`, `days until 2026-12-25`, `20% of 80`, `20% off 80`, `80 + 20%`. Type `calc` or `=` for recent answers (not dumped on an empty root query).
+- Date and percent math too: `today + 7d`, `100 days from now`, `days until 2026-12-25`, `20% of 80`, `20% off 80`, `80 + 20%`. Type `calc ` (with the space) or `=` for recent answers (not dumped on an empty root query).
 - Ctrl+K opens an action panel on the selected result (pin favorite, set alias, copy path, paste, open with, window layouts, quit, uninstall). Ctrl+? still opens Ask AI. Ctrl+F files, Ctrl+N notes, Ctrl+, settings stay.
 - Window layouts: halves, quarters, maximize, center, almost-maximize, next/previous display. `layout +name` saves the current arrangement; apply a saved layout from root or the window switcher.
 - Quit, force-quit, and quit-all (with a confirm step). Uninstall a mapped pacman or Flatpak app from the action panel.

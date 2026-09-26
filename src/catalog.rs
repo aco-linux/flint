@@ -58,23 +58,34 @@ const TIER_WEATHER: u32 = 110_000;
 const TIER_FOCUS: u32 = 110_000;
 const TIER_LAYOUT_SAVE: u32 = 100_000;
 const TIER_EMOJI: u32 = 92_000;
+/// Below any title match, above the web fallback.
+const TIER_EMOJI_SOFT: u32 = 1_000;
 const TIER_SHELL: u32 = 90_000;
 const TIER_INSTANT: u32 = 85_000;
 const TIER_URI: u32 = 80_000;
 const TIER_INTENT: u32 = 70_000;
+/// An intent reached only by edit distance: above fuzzy noise, below any
+/// title prefix (4_000+), so a real app name is never displaced by a guess.
+const TIER_INTENT_GUESS: u32 = 3_000;
 const TIER_ASK: u32 = 50_000;
 const TIER_FILE_TYPE: u32 = 50_000;
 const TIER_APP_IN_TYPE_SEARCH: u32 = 8_000;
 const TIER_WEB_INTENT: u32 = 12_000;
 const TIER_WEB_ASK: u32 = 8_000;
 const TIER_WEB_FALLBACK: u32 = 400;
-const TIER_PATH: u32 = 12_000;
+/// `Run <binary>` for a PATH executable: useful when nothing else matches,
+/// never above an app whose title or keywords match (`vim` → Neovim first).
+const TIER_PATH: u32 = 1_200;
 const TIER_GIF: u32 = 65_000;
 const TIER_TIME: u32 = 60_000;
 
 const TITLE_EXACT: u32 = 10_000;
 const TITLE_PREFIX: u32 = 4_000;
 const TITLE_WORD_OR_INITIALS: u32 = 2_500;
+/// The query is one of the app's own keywords (`paint` → Pinta, `browser`
+/// → Firefox): stronger than a typo of some other title (`paint` ≈ Print).
+const KEYWORD_EXACT: u32 = 2_200;
+const TITLE_SUBSTRING: u32 = 1_800;
 const KEYWORD_PREFIX: u32 = 1_500;
 const TYPO_CAP: u32 = 2_400;
 
@@ -84,6 +95,8 @@ struct IndexEntry {
     title_lc: String,
     words: Vec<String>,
     initials: String,
+    /// Initials over camelCase / digit parts: `YouTube` → `yt`, `GitHub` → `gh`.
+    part_initials: String,
     keywords: String,
     keywords_lc: String,
     subtitle_lc: String,
@@ -93,15 +106,28 @@ struct IndexEntry {
 impl IndexEntry {
     fn from_item(item: &Item, alias: Option<&str>) -> Self {
         let title_lc = item.title.to_lowercase();
-        let words: Vec<String> = title_lc
+        let plain: Vec<String> = title_lc
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(str::to_string)
             .collect();
-        let initials: String = words
+        // `YouTube` → you·tube, `1Password` → 1·password, `LibreOffice Calc` →
+        // libre·office·calc, so `yt`, `pass` and `office` land like Raycast.
+        let parts = title_parts(&item.title);
+        let initials: String = plain
             .iter()
             .filter_map(|word| word.chars().next())
             .collect();
+        let part_initials: String = parts
+            .iter()
+            .filter_map(|word| word.chars().next())
+            .collect();
+        let mut words = plain;
+        for part in parts {
+            if !words.contains(&part) {
+                words.push(part);
+            }
+        }
         let alias_lc = alias
             .map(str::trim)
             .filter(|alias| !alias.is_empty())
@@ -117,12 +143,56 @@ impl IndexEntry {
             title_lc,
             words,
             initials,
+            part_initials,
             keywords,
             keywords_lc,
             subtitle_lc: item.subtitle.to_lowercase(),
             alias_lc,
         }
     }
+}
+
+/// Words the catalog knows: titles, title words, and keywords (4+ letters).
+/// Intent and type-word typo guesses defer to these, so `lock` stays Lock
+/// screen instead of becoming "clock".
+fn build_lexicon<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<String> {
+    let mut lexicon = files::type_words();
+    for item in items {
+        lexicon.push(item.title.clone());
+        for part in item
+            .title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .chain(item.keywords.split_whitespace())
+        {
+            if part.len() >= 4 {
+                lexicon.push(part.to_string());
+            }
+        }
+    }
+    lexicon
+}
+
+/// Split a title on separators, lower→upper case changes, and letter↔digit
+/// changes. Lowercased. `ChatGPT` → chat, gpt · `btop++` → btop.
+fn title_parts(title: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for token in title.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let chars: Vec<char> = token.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let (a, b) = (chars[i - 1], chars[i]);
+            let case_break = a.is_ascii_lowercase() && b.is_ascii_uppercase();
+            let digit_break = a.is_ascii_digit() != b.is_ascii_digit();
+            if case_break || digit_break {
+                parts.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                start = i;
+            }
+        }
+        if start < chars.len() {
+            parts.push(chars[start..].iter().collect::<String>().to_lowercase());
+        }
+    }
+    parts
 }
 
 pub struct Catalog {
@@ -188,30 +258,21 @@ impl Catalog {
         let custom_layouts = crate::layout::custom_items();
         let windows = hypr::load_windows();
         let mut index = HashMap::new();
-        let mut lexicon = files::type_words();
-        for item in apps
-            .iter()
-            .chain(commands.iter())
-            .chain(extensions.iter())
-            .chain(installed.iter())
-            .chain(windows.iter())
-            .chain(custom_layouts.iter())
-        {
+        let all = || {
+            apps.iter()
+                .chain(commands.iter())
+                .chain(extensions.iter())
+                .chain(installed.iter())
+                .chain(windows.iter())
+                .chain(custom_layouts.iter())
+        };
+        for item in all() {
             index.insert(
                 item.id.clone(),
                 IndexEntry::from_item(item, aliases.get(&item.id)),
             );
-            lexicon.push(item.title.clone());
-            for part in item
-                .title
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .chain(item.keywords.split_whitespace())
-            {
-                if part.len() >= 4 {
-                    lexicon.push(part.to_string());
-                }
-            }
         }
+        let lexicon = build_lexicon(all());
         for link in &quicklinks {
             let item = link.to_item("");
             index.insert(
@@ -458,35 +519,56 @@ impl Catalog {
             || meaning.has(IntentKind::Time)
             || meaning.has(IntentKind::Calendar)
             || meaning.has(IntentKind::Email);
-        if !suppress_emoji && crate::emoji::looks_like_query(query) {
-            for (i, item) in crate::emoji::search(query, 8).into_iter().enumerate() {
-                results.push(Scored::new(item, TIER_EMOJI.saturating_sub(i as u32 * 10)));
+        if !suppress_emoji {
+            // `:fire:` or a pasted glyph means emoji. A plain word only offers a
+            // few exact-name emoji below real matches, so `fire` is Firefox
+            // first and `term` never surfaces 🍉 via "watermelon".
+            let explicit = crate::emoji::is_explicit_query(query);
+            if explicit || crate::emoji::names_exactly(query) {
+                let (tier, cap) = if explicit {
+                    (TIER_EMOJI, 8)
+                } else {
+                    (TIER_EMOJI_SOFT, 3)
+                };
+                for (i, item) in crate::emoji::search(query, cap).into_iter().enumerate() {
+                    results.push(Scored::new(item, tier.saturating_sub(i as u32 * 10)));
+                }
             }
         }
 
         for hit in &meaning.intents {
+            // A typo-distance guess (`wether`) still offers the card, but under
+            // real title matches instead of pinning row 0.
+            let tier = |confident: u32| {
+                if hit.score >= intent::CONFIDENT {
+                    confident
+                } else {
+                    TIER_INTENT_GUESS
+                }
+            };
             match hit.kind {
                 IntentKind::Weather => results.push(Scored::new(
                     weather::item(weather::cached().as_ref()),
-                    TIER_WEATHER,
+                    tier(TIER_WEATHER),
                 )),
-                IntentKind::Time => {
-                    results.push(Scored::new(weather::time_item(), TIER_TIME + hit.score))
-                }
+                IntentKind::Time => results.push(Scored::new(
+                    weather::time_item(),
+                    tier(TIER_TIME + hit.score),
+                )),
                 IntentKind::Calendar => {
-                    results.push(Scored::new(calendar_stub(), TIER_INTENT + hit.score));
+                    results.push(Scored::new(calendar_stub(), tier(TIER_INTENT + hit.score)));
                 }
                 IntentKind::Email => {
                     results.push(Scored::new(
                         crate::mail::stub(&self.settings.borrow()),
-                        TIER_INTENT + hit.score,
+                        tier(TIER_INTENT + hit.score),
                     ));
                 }
                 IntentKind::Gif => {
                     let terms = intent::gif_terms(query);
                     results.push(Scored::new(
                         crate::gif::search_item(if terms.is_empty() { query } else { &terms }),
-                        TIER_GIF + hit.score,
+                        tier(TIER_GIF + hit.score),
                     ));
                 }
                 IntentKind::Web => {
@@ -551,11 +633,6 @@ impl Catalog {
             results.push(Scored::new(item, TIER_PATH));
         }
 
-        if type_search {
-            let label = file_query.type_label.as_deref().unwrap_or("Files");
-            results.push(Scored::new(files_searching_item(label), TIER_FILE_TYPE));
-        }
-
         let now = usage::now_secs();
         let windows = self.windows.borrow();
         let installed = self.installed.borrow();
@@ -586,6 +663,7 @@ impl Catalog {
         pool.extend(custom_layouts.iter());
 
         let mut ranked: Vec<(u32, &Item)> = Vec::new();
+        let mut title_hit = false;
         for item in pool {
             let owned;
             let entry = match index.get(&item.id) {
@@ -610,6 +688,9 @@ impl Catalog {
                 favorite: favs.is_pinned(&item.id),
             };
             if let Some(score) = rank(&mut matcher, &pattern, &mut nucleo_buf, input) {
+                if type_search && !title_hit {
+                    title_hit = title_tier(&q_lc, entry) >= TITLE_WORD_OR_INITIALS;
+                }
                 ranked.push((score.saturating_add(app_bonus), item));
             } else if let Some(score) =
                 rank_expansions(&mut matcher, &mut nucleo_buf, &meaning.expansions, input)
@@ -619,6 +700,15 @@ impl Catalog {
         }
 
         results.extend(take_scored(ranked, mix_limit.max(file_limit), &self.usage));
+
+        // A type word reserves the top rows for files (`pdf`, `markdown`,
+        // `video`) unless it is also the name of something: `code` is VS Code
+        // before source files, `text` is Text Editor before .txt files.
+        let type_search = type_search && (file_query.explicit || !title_hit);
+        if type_search {
+            let label = file_query.type_label.as_deref().unwrap_or("Files");
+            results.push(Scored::new(files_searching_item(label), TIER_FILE_TYPE));
+        }
 
         if include_in_root && file_query.wants_files() {
             for item in files::well_known_folders(query) {
@@ -1088,6 +1178,12 @@ impl Catalog {
                 "Context-aware search",
                 s.general.context_aware,
                 "hyprland focused window class clipboard",
+            ),
+            setting_toggle(
+                "blur",
+                "Hide on focus loss",
+                s.general.hide_on_blur,
+                "blur dismiss click away unfocus close raycast",
             ),
             setting_cycle(
                 "web",
@@ -2291,29 +2387,7 @@ fn rank(
         && !q_lc.is_empty()
         && (entry.alias_lc == q_lc || entry.alias_lc.starts_with(q_lc));
 
-    let exact_title = !q_lc.is_empty() && entry.title_lc == q_lc;
-    let title_prefix = !q_lc.is_empty() && entry.title_lc.starts_with(q_lc);
-    let word_prefix = !q_lc.is_empty() && entry.words.iter().any(|word| word.starts_with(q_lc));
-    let initials = !q_lc.is_empty()
-        && (entry.initials == q_lc
-            || (!entry.initials.is_empty() && entry.initials.starts_with(q_lc)));
-    let keyword_hit = !q_lc.is_empty()
-        && entry
-            .keywords_lc
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == q_lc || word.starts_with(q_lc));
-
-    let title_tier = if exact_title {
-        TITLE_EXACT
-    } else if title_prefix {
-        TITLE_PREFIX
-    } else if word_prefix || initials {
-        TITLE_WORD_OR_INITIALS
-    } else if keyword_hit {
-        KEYWORD_PREFIX
-    } else {
-        0
-    };
+    let title_tier = title_tier(q_lc, entry);
 
     if nucleo == 0 && typo.is_none() && !alias_hit && title_tier == 0 {
         return None;
@@ -2327,10 +2401,12 @@ fn rank(
     score = score.saturating_add(usage::score(input.usage.get(&input.item.id), input.now));
     score = score.saturating_add(match input.item.kind {
         Kind::Weather | Kind::Calendar | Kind::Mail => 220,
+        // Apps are what people launch most; niche commands should not win a
+        // tie against them (`f` → Firefox / Files before "Fix grammar").
+        Kind::App => 300,
         Kind::Extension => 120,
         Kind::Ai | Kind::Note => 90,
         Kind::Media => 90,
-        Kind::App => 80,
         Kind::Window => 70,
         Kind::Snippet => 70,
         Kind::Command | Kind::Settings | Kind::Store => 60,
@@ -2350,6 +2426,51 @@ fn rank(
         score = score.saturating_add(8_000);
     }
     Some(score)
+}
+
+/// How the query meets the title (and, weakest, the keywords). No fuzzy
+/// scoring here: this is the tier a result earns before usage and bonuses.
+fn title_tier(q_lc: &str, entry: &IndexEntry) -> u32 {
+    let exact_title = !q_lc.is_empty() && entry.title_lc == q_lc;
+    let title_prefix = !q_lc.is_empty() && entry.title_lc.starts_with(q_lc);
+    let word_prefix = !q_lc.is_empty() && entry.words.iter().any(|word| word.starts_with(q_lc));
+    let initials = q_lc.chars().count() >= 2
+        && [&entry.initials, &entry.part_initials]
+            .iter()
+            .any(|initials| initials.starts_with(q_lc));
+    // `vim` inside Neovim, `pad` inside Notepad: contiguous, not scattered.
+    let title_substring = q_lc.chars().count() >= 3 && entry.title_lc.contains(q_lc);
+    let (mut keyword_exact, mut keyword_hit) = (false, false);
+    if !q_lc.is_empty() {
+        for word in entry
+            .keywords_lc
+            .split(|c: char| !c.is_ascii_alphanumeric())
+        {
+            if word.starts_with(q_lc) {
+                keyword_hit = true;
+                if word.len() == q_lc.len() && q_lc.len() >= 3 {
+                    keyword_exact = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if exact_title {
+        TITLE_EXACT
+    } else if title_prefix {
+        TITLE_PREFIX
+    } else if word_prefix || initials {
+        TITLE_WORD_OR_INITIALS
+    } else if keyword_exact {
+        KEYWORD_EXACT
+    } else if title_substring {
+        TITLE_SUBSTRING
+    } else if keyword_hit {
+        KEYWORD_PREFIX
+    } else {
+        0
+    }
 }
 
 fn typo_score(q_lc: &str, entry: &IndexEntry) -> Option<u32> {
@@ -2880,8 +3001,8 @@ mod tests {
                 .iter()
                 .any(|row| row.item.id == "cmd:unfocus")
         );
-        assert_eq!(catalog.search_fast("voice").0, crate::mode::Mode::Voice);
-        let voice = catalog.search_fast("voice").1;
+        assert_eq!(catalog.search_fast("voice ").0, crate::mode::Mode::Voice);
+        let voice = catalog.search_fast("voice ").1;
         assert!(voice.iter().any(|row| row.item.id == "voice:toggle"));
         assert!(voice.iter().any(|row| row.item.id == "cmd:dictate-app"));
         assert!(crate::focus::live_item().is_none());
@@ -2953,7 +3074,7 @@ mod tests {
                 Rc::new(RefCell::new(Store::load())),
                 Rc::new(RefCell::new(Settings::default())),
             );
-            let rows = catalog.search_fast("voice").1;
+            let rows = catalog.search_fast("voice ").1;
             assert!(
                 rows.iter()
                     .any(|row| row.item.keywords.contains("remember this utterance")),
@@ -3107,7 +3228,7 @@ mod tests {
             Rc::new(RefCell::new(Store::load())),
             Rc::new(RefCell::new(Settings::default())),
         );
-        let (mode, rows) = catalog.search_fast("emoji");
+        let (mode, rows) = catalog.search_fast("emoji ");
         assert_eq!(mode, crate::mode::Mode::Emoji);
         assert!(rows.len() >= 8, "empty emoji query should list the picker");
         assert!(
@@ -3235,6 +3356,26 @@ mod tests {
             clips: std::rc::Rc::new(std::cell::RefCell::new(crate::clipboard::Store::default())),
             settings: std::rc::Rc::new(std::cell::RefCell::new(crate::config::Settings::default())),
         }
+    }
+
+    /// Catalog with the real built-in commands and extensions next to `apps`.
+    pub(crate) fn real_catalog(apps: Vec<Item>) -> super::Catalog {
+        let mut catalog = test_catalog(apps);
+        catalog.commands = super::system_commands();
+        catalog.extensions = super::extension_items();
+        let mut index = catalog.index.borrow().clone();
+        for item in catalog.commands.iter().chain(catalog.extensions.iter()) {
+            index.insert(item.id.clone(), super::IndexEntry::from_item(item, None));
+        }
+        *catalog.index.borrow_mut() = index;
+        catalog.lexicon = super::build_lexicon(
+            catalog
+                .apps
+                .iter()
+                .chain(catalog.commands.iter())
+                .chain(catalog.extensions.iter()),
+        );
+        catalog
     }
 
     fn rank_item(query: &str, item: &Item, usage: &crate::usage::Map, now: u64) -> u32 {
@@ -3935,5 +4076,452 @@ mod tests {
             "browser fallback last"
         );
         assert!(ordered.iter().all(|item| item.kind == Kind::Web));
+    }
+}
+
+#[cfg(test)]
+mod ranking_eval {
+    use crate::item::{Action, Icon, Item, Kind};
+
+    /// (desktop id, Name, Comment/GenericName, Keywords) as a typical Omarchy install ships them.
+    pub(crate) const APPS: &[(&str, &str, &str, &str)] = &[
+        (
+            "firefox.desktop",
+            "Firefox",
+            "Browse the World Wide Web",
+            "Internet WWW Browser Web Explorer",
+        ),
+        (
+            "chromium.desktop",
+            "Chromium",
+            "Access the Internet",
+            "Browser Web Web Browser chromium",
+        ),
+        (
+            "Alacritty.desktop",
+            "Alacritty",
+            "A fast, cross-platform, OpenGL terminal emulator",
+            "shell terminal Terminal alacritty",
+        ),
+        (
+            "code.desktop",
+            "Visual Studio Code",
+            "Code Editing. Redefined.",
+            "vscode Text Editor code",
+        ),
+        (
+            "nvim.desktop",
+            "Neovim",
+            "Edit text files",
+            "Text editor nvim",
+        ),
+        (
+            "org.gnome.Nautilus.desktop",
+            "Files",
+            "Access and organize files",
+            "folder manager explore disk filesystem nautilus",
+        ),
+        (
+            "spotify.desktop",
+            "Spotify",
+            "Music for everyone",
+            "Music Player Streaming Online",
+        ),
+        ("slack.desktop", "Slack", "Slack Desktop", ""),
+        (
+            "discord.desktop",
+            "Discord",
+            "All-in-one voice and text chat for gamers",
+            "",
+        ),
+        (
+            "signal-desktop.desktop",
+            "Signal",
+            "Private messaging from your desktop",
+            "sgnl chat im messaging messenger sms",
+        ),
+        ("obsidian.desktop", "Obsidian", "Obsidian", ""),
+        (
+            "1password.desktop",
+            "1Password",
+            "Password manager and secure wallet",
+            "",
+        ),
+        (
+            "steam.desktop",
+            "Steam",
+            "Application for managing and playing games on Steam",
+            "",
+        ),
+        (
+            "org.gnome.Calculator.desktop",
+            "Calculator",
+            "Perform arithmetic, scientific or financial calculations",
+            "calculation arithmetic scientific financial",
+        ),
+        (
+            "libreoffice-writer.desktop",
+            "LibreOffice Writer",
+            "Create and edit text and graphics in letters, reports, documents and Web pages.",
+            "Text Letter Fax Document OpenDocument Doc Docx Rtf",
+        ),
+        (
+            "libreoffice-calc.desktop",
+            "LibreOffice Calc",
+            "Perform calculations, analyze information and manage lists in spreadsheets.",
+            "Accounting Stats OpenDocument Spreadsheet Chart Microsoft Excel xls xlsx csv",
+        ),
+        (
+            "libreoffice-impress.desktop",
+            "LibreOffice Impress",
+            "Create and edit presentations for slideshows, meeting and Web pages.",
+            "Slideshow Slides OpenDocument Presentation Microsoft PowerPoint pptx",
+        ),
+        (
+            "gimp.desktop",
+            "GNU Image Manipulation Program",
+            "Create images and edit photographs",
+            "GIMP graphic design illustration painting Image Editor gimp",
+        ),
+        (
+            "org.inkscape.Inkscape.desktop",
+            "Inkscape",
+            "Create and edit Scalable Vector Graphics images",
+            "image editor vector illustrator svg",
+        ),
+        (
+            "mpv.desktop",
+            "mpv Media Player",
+            "Play movies and songs",
+            "mpv media player video audio tv",
+        ),
+        (
+            "vlc.desktop",
+            "VLC media player",
+            "Read, capture, broadcast your multimedia streams",
+            "Player Capture DVD Audio Video Server Broadcast",
+        ),
+        (
+            "btop.desktop",
+            "btop++",
+            "Resource monitor that shows usage and stats",
+            "system monitor cpu memory processes btop",
+        ),
+        (
+            "typora.desktop",
+            "Typora",
+            "a minimal Markdown reading & writing app",
+            "markdown",
+        ),
+        ("zoom.desktop", "Zoom", "Zoom Video Conference", ""),
+        (
+            "org.telegram.desktop.desktop",
+            "Telegram Desktop",
+            "Official desktop version of Telegram messaging app",
+            "tg chat im messaging messenger sms tdesktop",
+        ),
+        (
+            "thunderbird.desktop",
+            "Thunderbird",
+            "Send and receive mail with Thunderbird",
+            "Email E-mail Newsgroup Feed RSS",
+        ),
+        (
+            "com.obsproject.Studio.desktop",
+            "OBS Studio",
+            "Free and Open Source Streaming/Recording Software",
+            "streaming recording screencast",
+        ),
+        (
+            "org.gnome.Evince.desktop",
+            "Document Viewer",
+            "View multipage documents",
+            "pdf ps postscript dvi xps djvu tiff document presentation viewer evince",
+        ),
+        (
+            "imv.desktop",
+            "imv",
+            "Image viewer for X11 and Wayland",
+            "photo picture",
+        ),
+        (
+            "org.gnome.baobab.desktop",
+            "Disk Usage Analyzer",
+            "Check folder sizes and available disk space",
+            "storage space cleanup",
+        ),
+        (
+            "org.gnome.TextEditor.desktop",
+            "Text Editor",
+            "Edit text files",
+            "Plain Notepad",
+        ),
+        (
+            "org.pulseaudio.pavucontrol.desktop",
+            "Volume Control",
+            "Adjust the volume level",
+            "pavucontrol Microphone Volume Fade Balance Headset Speakers Headphones Audio Mixer Output Input Devices Playback Recording System Sounds",
+        ),
+        (
+            "blueberry.desktop",
+            "Bluetooth",
+            "Configure Bluetooth settings",
+            "bluetooth",
+        ),
+        (
+            "localsend.desktop",
+            "LocalSend",
+            "An open source cross-platform alternative to AirDrop",
+            "airdrop share",
+        ),
+        (
+            "kdenlive.desktop",
+            "Kdenlive",
+            "Video Editor",
+            "editor video",
+        ),
+        (
+            "xournalpp.desktop",
+            "Xournal++",
+            "Take handwritten notes",
+            "notes pdf annotate",
+        ),
+        (
+            "pinta.desktop",
+            "Pinta",
+            "Easily create and edit images",
+            "draw drawing paint painting graphics raster 2d",
+        ),
+        ("HEY.desktop", "HEY", "HEY", ""),
+        ("Basecamp.desktop", "Basecamp", "Basecamp", ""),
+        ("WhatsApp.desktop", "WhatsApp", "WhatsApp", ""),
+        (
+            "Google Photos.desktop",
+            "Google Photos",
+            "Google Photos",
+            "",
+        ),
+        (
+            "Google Messages.desktop",
+            "Google Messages",
+            "Google Messages",
+            "",
+        ),
+        ("ChatGPT.desktop", "ChatGPT", "ChatGPT", ""),
+        ("YouTube.desktop", "YouTube", "YouTube", ""),
+        ("GitHub.desktop", "GitHub", "GitHub", ""),
+        ("X.desktop", "X", "X", ""),
+        ("Figma.desktop", "Figma", "Figma", ""),
+        ("Discord-web.desktop", "Discord Web", "Discord", ""),
+        ("Zoom-web.desktop", "Zoom Web", "Zoom", ""),
+        ("Omarchy.desktop", "Omarchy Manual", "Omarchy", ""),
+        (
+            "docker.desktop",
+            "Docker",
+            "Manage containers with lazydocker",
+            "",
+        ),
+        (
+            "nm-connection-editor.desktop",
+            "Advanced Network Configuration",
+            "Manage and change your network connection settings",
+            "network wifi connection",
+        ),
+        (
+            "org.gnome.Settings.desktop",
+            "Settings",
+            "Utility to configure the system",
+            "Preferences Settings",
+        ),
+        (
+            "cups.desktop",
+            "Print Settings",
+            "Configure printers",
+            "printer",
+        ),
+        (
+            "dropbox.desktop",
+            "Dropbox",
+            "Access your Dropbox folder",
+            "",
+        ),
+        (
+            "gnome-disks.desktop",
+            "Disks",
+            "Manage Drives and Media",
+            "disk drive volume fstab partition",
+        ),
+        (
+            "org.gnome.Loupe.desktop",
+            "Image Viewer",
+            "View images",
+            "Picture Slideshow Graphics",
+        ),
+        (
+            "gparted.desktop",
+            "GParted",
+            "Create, reorganize, and delete partitions",
+            "Partition",
+        ),
+        (
+            "postman.desktop",
+            "Postman",
+            "Build, test, and document your APIs faster",
+            "api http",
+        ),
+    ];
+
+    pub(crate) fn apps() -> Vec<Item> {
+        APPS.iter()
+            .map(|(id, title, sub, kw)| Item {
+                id: format!("app:{id}"),
+                title: (*title).into(),
+                subtitle: (*sub).into(),
+                keywords: (*kw).into(),
+                kind: Kind::App,
+                icon: Icon::None,
+                action: Action::Copy(String::new()),
+            })
+            .collect()
+    }
+
+    fn top(catalog: &super::Catalog, query: &str) -> (crate::mode::Mode, Vec<Item>) {
+        let (mode, rows) = catalog.search_fast(query);
+        (mode, rows.into_iter().map(|row| row.item).collect())
+    }
+
+    /// What a Raycast user would expect as row 0 on a fresh install (no usage
+    /// history), for queries that used to land on the wrong thing.
+    #[test]
+    fn everyday_queries_put_the_obvious_app_first() {
+        let catalog = super::tests::real_catalog(apps());
+        let expect: &[(&str, &[&str])] = &[
+            ("fir", &["Firefox"]),
+            ("fire", &["Firefox"]),
+            ("blue", &["Bluetooth"]),
+            ("vol", &["Volume Control"]),
+            ("you", &["YouTube"]),
+            ("yt", &["YouTube"]),
+            ("tube", &["YouTube"]),
+            ("gh", &["GitHub"]),
+            ("pass", &["1Password"]),
+            ("password", &["1Password"]),
+            (
+                "office",
+                &[
+                    "LibreOffice Calc",
+                    "LibreOffice Writer",
+                    "LibreOffice Impress",
+                ],
+            ),
+            ("vim", &["Neovim"]),
+            ("nvim", &["Neovim"]),
+            ("code", &["Visual Studio Code"]),
+            ("text", &["Text Editor"]),
+            ("image", &["Image Viewer"]),
+            ("paint", &["Pinta"]),
+            ("browser", &["Chromium", "Firefox"]),
+            ("calc", &["Calculator"]),
+            ("set", &["Settings"]),
+            ("notes", &["Notes"]),
+            ("clipboard", &["Clipboard History"]),
+            ("emoji", &["Emoji"]),
+            ("discord", &["Discord"]),
+            ("gpt", &["ChatGPT"]),
+        ];
+        let mut wrong = Vec::new();
+        for (query, want) in expect {
+            let (mode, rows) = top(&catalog, query);
+            let got = rows.first().map(|item| item.title.as_str()).unwrap_or("");
+            if mode != crate::mode::Mode::Root || !want.contains(&got) {
+                wrong.push(format!("{query:?}: {mode:?} → {got:?}, want {want:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "wrong row 0:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn guesses_never_take_row_zero_from_real_words() {
+        let catalog = super::tests::real_catalog(apps());
+        // Emoji only by exact name, and below real matches.
+        for query in [
+            "term", "fire", "blue", "vol", "you", "top", "power", "password",
+        ] {
+            let (_, rows) = top(&catalog, query);
+            assert!(
+                rows.first()
+                    .is_some_and(|item| !item.id.starts_with("emoji:")),
+                "{query}: emoji took row 0"
+            );
+            assert!(
+                !rows.iter().any(|item| item.title.contains("Watermelon")),
+                "{query}: substring emoji leaked"
+            );
+        }
+        // Words the catalog knows are not typos of weather / time. (`theme`
+        // and `lock` are known only where Omarchy's commands are installed.)
+        for query in ["paint", "theme", "lock"] {
+            let known = catalog
+                .lexicon
+                .iter()
+                .any(|word| word.to_lowercase().starts_with(query));
+            let (_, rows) = top(&catalog, query);
+            let guessed = rows
+                .iter()
+                .any(|item| matches!(item.kind, Kind::Weather | Kind::Calc));
+            assert!(
+                !known || !guessed,
+                "{query}: intent guess for a known word: {:?}",
+                rows.iter().take(3).map(|i| &i.title).collect::<Vec<_>>()
+            );
+        }
+        // Four-letter words are not file-type typos (down ≠ mdown, pass ≠ sass).
+        for query in ["down", "pass"] {
+            let (_, rows) = top(&catalog, query);
+            assert!(
+                !rows.iter().any(|item| item.title.contains("searching")),
+                "{query}: became a file-type search"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_signals_still_win() {
+        let catalog = super::tests::real_catalog(apps());
+        let (_, rows) = top(&catalog, ":fire");
+        assert!(rows[0].id.starts_with("emoji:"));
+        let (_, rows) = top(&catalog, "we");
+        assert_eq!(rows[0].kind, Kind::Weather, "we → live weather stays");
+        let (_, rows) = top(&catalog, "wether");
+        assert!(rows.iter().take(3).any(|item| item.kind == Kind::Weather));
+        let (_, rows) = top(&catalog, "pdf");
+        assert!(
+            rows[0].title.contains("searching"),
+            "type words still search files"
+        );
+        let (_, rows) = top(&catalog, "1+1");
+        assert_eq!(rows[0].kind, Kind::Calc);
+        let (mode, _) = top(&catalog, "calc ");
+        assert_eq!(
+            mode,
+            crate::mode::Mode::Calc,
+            "keyword + space still enters the mode"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn ranking_report() {
+        let catalog = super::tests::real_catalog(apps());
+        let queries = std::env::var("Q").unwrap_or_default();
+        for q in queries.split(',') {
+            let (mode, rows) = catalog.search_fast(q);
+            let top: Vec<String> = rows
+                .iter()
+                .take(5)
+                .map(|r| format!("{} [{}]", r.item.title, r.score))
+                .collect();
+            println!("{q:>16} {mode:?}: {}", top.join(" | "));
+        }
     }
 }

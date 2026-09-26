@@ -127,6 +127,9 @@ struct State {
     thumb_miss: HashSet<PathBuf>,
     pane: Pane,
     media_restore: Option<MediaRestore>,
+    /// Bumped each time the launcher is shown, so a focus-loss check queued
+    /// before a hide cannot dismiss the next showing.
+    show_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -479,6 +482,7 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
             thumb_miss: HashSet::new(),
             pane: Pane::List,
             media_restore: None,
+            show_gen: 0,
         })),
         live_jobs: live_tx,
         live_cancel: live_cancel.clone(),
@@ -554,6 +558,22 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
         move |_| {
             shell.hide();
             Propagation::Stop
+        }
+    });
+
+    window.connect_is_active_notify({
+        let shell = shell.clone();
+        move |window| {
+            if window.is_active() {
+                return;
+            }
+            // Give focus a moment to settle: compositors can bounce it while a
+            // window maps, and Flint's own dialogs take it on purpose.
+            let shell = shell.clone();
+            let generation = shell.state.borrow().show_gen;
+            gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+                shell.hide_if_blurred(generation);
+            });
         }
     });
 
@@ -650,6 +670,10 @@ impl Shell {
     }
 
     fn show_launcher(&self) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.show_gen = st.show_gen.wrapping_add(1);
+        }
         hypr::float_launcher();
         self.window
             .set_default_size(crate::WINDOW_WIDTH, crate::WINDOW_HEIGHT);
@@ -659,6 +683,32 @@ impl Shell {
 
     pub fn hide(&self) {
         self.hide_inner(true);
+    }
+
+    /// Raycast-style dismissal: another app took focus, so get out of the way.
+    /// Recording, Flint's own windows, and the setting being off keep it open.
+    fn hide_if_blurred(&self, generation: u64) {
+        if self.window.is_active() {
+            return;
+        }
+        {
+            let st = self.state.borrow();
+            if !st.visible
+                || st.show_gen != generation
+                || st.voice.state() != voice::State::Idle
+                || !st.catalog.settings.borrow().general.hide_on_blur
+            {
+                return;
+            }
+        }
+        let own_window_active = self
+            .window
+            .application()
+            .is_some_and(|app| app.windows().iter().any(|w| w.is_active()));
+        if own_window_active {
+            return;
+        }
+        self.hide();
     }
 
     fn hide_keep_voice(&self) {

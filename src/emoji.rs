@@ -1872,22 +1872,28 @@ pub fn search(query: &str, limit: usize) -> Vec<Item> {
         .collect()
 }
 
-pub fn looks_like_query(query: &str) -> bool {
+/// `:shortcode` or a pasted emoji glyph: the user is certainly after emoji.
+pub fn is_explicit_query(query: &str) -> bool {
     let q = query.trim();
-    if q.starts_with(':') && q.len() >= 3 {
-        return true;
-    }
-    if q.chars().any(|c| {
-        let n = c as u32;
-        n >= 0x1F300 || (0x2600..=0x27BF).contains(&n)
-    }) {
-        return true;
-    }
-    let key = normalize(q);
+    (q.starts_with(':') && q.len() >= 3)
+        || q.chars().any(|c| {
+            let n = c as u32;
+            n >= 0x1F300 || (0x2600..=0x27BF).contains(&n)
+        })
+}
+
+/// A plain word that is exactly an emoji's shortcode, name, or one of its
+/// keywords (`fire`, `rocket`). Substrings (`term` in "watermelon") do not count.
+pub fn names_exactly(query: &str) -> bool {
+    let key = normalize(query);
     if key.chars().count() < 3 {
         return false;
     }
-    TABLE.iter().any(|emoji| matches_key(emoji, &key))
+    TABLE.iter().any(|emoji| {
+        emoji.shortcode == key
+            || emoji.name.eq_ignore_ascii_case(&key)
+            || emoji.keywords.split_whitespace().any(|word| word == key)
+    })
 }
 
 fn rank(emoji: &Emoji, key: &str, raw: &str) -> Option<u32> {
@@ -1951,7 +1957,7 @@ fn to_item(emoji: &Emoji) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{TABLE, looks_like_query, search};
+    use super::{TABLE, is_explicit_query, names_exactly, search};
     use crate::item::Action;
 
     #[test]
@@ -1978,10 +1984,15 @@ mod tests {
         assert!(
             matches!(short[0].action, Action::Paste(ref g) if g.contains('😄') || g.contains('😊') || !g.is_empty())
         );
-        assert!(looks_like_query("smile"));
-        assert!(looks_like_query(":smile:"));
-        assert!(!looks_like_query("firefox"));
-        assert!(!looks_like_query("sm"));
+        assert!(names_exactly("smile"));
+        assert!(is_explicit_query(":smile:"));
+        assert!(!is_explicit_query("smile"));
+        assert!(!names_exactly("firefox"));
+        assert!(!names_exactly("sm"));
+        assert!(
+            !names_exactly("term"),
+            "substring of watermelon is not a name"
+        );
     }
 
     #[test]

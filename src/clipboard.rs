@@ -263,6 +263,7 @@ pub(crate) fn sort_and_trim_entries(entries: &mut Vec<Entry>) -> Vec<String> {
 }
 
 pub fn watch(store: Rc<RefCell<Store>>) {
+    WATCHED.with(|slot| *slot.borrow_mut() = Some(store.clone()));
     if let Some(display) = gtk4::gdk::Display::default() {
         let clipboard = display.clipboard();
         clipboard.connect_changed({
@@ -271,25 +272,86 @@ pub fn watch(store: Rc<RefCell<Store>>) {
         });
         capture(&clipboard, store.clone());
     }
+    // On Wayland a GTK client only hears about the clipboard while one of its
+    // windows has keyboard focus, so a resident launcher would miss everything
+    // copied in other apps. `wl-paste --watch` uses the data-control protocol
+    // (Hyprland, Sway, KDE) and sees every copy. Where it is unsupported it
+    // exits at once and the GTK path above still records what it can.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        std::thread::spawn(watch_wayland);
+    }
 }
 
 fn capture(clipboard: &gtk4::gdk::Clipboard, store: Rc<RefCell<Store>>) {
     clipboard.read_text_async(gio::Cancellable::NONE, move |res| {
         if let Ok(Some(text)) = res {
-            let changed = store.borrow_mut().ingest(text.to_string());
-            if changed {
-                store.borrow().persist();
-                ON_INGEST.with(|hook| {
-                    if let Some(cb) = hook.borrow().as_ref() {
-                        cb();
-                    }
-                });
-            }
+            ingest_text(&store, text.to_string());
         }
     });
 }
 
+fn ingest_text(store: &Rc<RefCell<Store>>, text: String) {
+    let changed = store.borrow_mut().ingest(text);
+    if changed {
+        store.borrow().persist();
+        ON_INGEST.with(|hook| {
+            if let Some(cb) = hook.borrow().as_ref() {
+                cb();
+            }
+        });
+    }
+}
+
+/// Runs on its own thread for the life of the daemon. Each clipboard change
+/// prints one line (wl-clipboard's `CLIPBOARD_STATE`); the text is then read
+/// with a bounded `wl-paste` and handed to the main loop for `ingest`.
+fn watch_wayland() {
+    let child = std::process::Command::new("wl-paste")
+        .args(["--watch", "sh", "-c", WATCH_SCRIPT])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else {
+        return;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return;
+    };
+    for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
+        let Ok(state) = line else {
+            break;
+        };
+        if !watch_state_is_recordable(&state) {
+            continue;
+        }
+        let Some(text) = paste_text(&["--no-newline", "--type", "text"]) else {
+            continue;
+        };
+        gtk4::glib::MainContext::default().invoke(move || {
+            WATCHED.with(|slot| {
+                if let Some(store) = slot.borrow().as_ref() {
+                    ingest_text(store, text);
+                }
+            });
+        });
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `wl-paste --watch` runs this per change. It must drain stdin so the source
+/// app is not left writing into a closed pipe.
+const WATCH_SCRIPT: &str = r#"cat >/dev/null; echo "${CLIPBOARD_STATE:-data}""#;
+
+/// Skip cleared clipboards and copies a password manager marked sensitive
+/// (`x-kde-passwordManagerHint: secret`), even before the regex secret check.
+fn watch_state_is_recordable(state: &str) -> bool {
+    !matches!(state.trim(), "clear" | "nil" | "sensitive")
+}
+
 thread_local! {
+    static WATCHED: RefCell<Option<Rc<RefCell<Store>>>> = const { RefCell::new(None) };
     static ON_INGEST: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
@@ -416,7 +478,7 @@ pub fn current_text() -> Option<String> {
 
 /// Primary selection. Job 29 is this, not AT-SPI. Tries `wl-paste --primary` then `-p`.
 pub fn primary_text() -> Option<String> {
-    paste_text(primary_paste_args()).or_else(|| paste_text(primary_paste_args_short()))
+    paste_text(primary_paste_args())
 }
 
 /// Primary selection, then the regular clipboard. Empty both → `None`.
@@ -428,19 +490,16 @@ pub(crate) fn primary_paste_args() -> &'static [&'static str] {
     &["--primary", "--no-newline"]
 }
 
-pub(crate) fn primary_paste_args_short() -> &'static [&'static str] {
-    &["-p", "--no-newline"]
-}
+/// `wl-paste` can block for as long as the app that owns the selection takes
+/// to answer. This runs when the launcher opens, so cap it.
+const PASTE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 fn paste_text(args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("wl-paste")
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let bytes = output_with_timeout(
+        std::process::Command::new("wl-paste").args(args),
+        PASTE_TIMEOUT,
+    )?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
     if text.trim().is_empty() {
         None
     } else {
@@ -448,9 +507,40 @@ fn paste_text(args: &[&str]) -> Option<String> {
     }
 }
 
+/// Stdout of a successful run, or `None` on failure or after `limit` (the
+/// child is killed).
+fn output_with_timeout(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let Ok(buf) = rx.recv_timeout(limit) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    child.wait().ok()?.success().then_some(buf)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Store, primary_paste_args, primary_paste_args_short};
+    use super::{
+        Store, WATCH_SCRIPT, output_with_timeout, primary_paste_args, watch_state_is_recordable,
+    };
 
     #[test]
     fn ingest_dedups_and_promotes() {
@@ -588,10 +678,40 @@ mod tests {
     #[test]
     fn job29_is_primary_selection_not_atspi() {
         assert_eq!(primary_paste_args(), &["--primary", "--no-newline"]);
-        assert_eq!(primary_paste_args_short(), &["-p", "--no-newline"]);
+    }
+
+    #[test]
+    fn wayland_watch_skips_sensitive_and_cleared_copies() {
+        assert!(watch_state_is_recordable("data"));
+        assert!(watch_state_is_recordable("data\n"));
+        assert!(!watch_state_is_recordable("sensitive"));
+        assert!(!watch_state_is_recordable("clear"));
+        assert!(!watch_state_is_recordable("nil"));
         assert!(
-            primary_paste_args().contains(&"--primary")
-                || primary_paste_args_short().contains(&"-p")
+            WATCH_SCRIPT.starts_with("cat >/dev/null"),
+            "drain the source pipe"
         );
+        assert!(WATCH_SCRIPT.contains("CLIPBOARD_STATE"));
+    }
+
+    #[test]
+    fn slow_paste_is_cut_off() {
+        let start = std::time::Instant::now();
+        let out = output_with_timeout(
+            std::process::Command::new("sh").args(["-c", "sleep 5; echo late"]),
+            std::time::Duration::from_millis(100),
+        );
+        assert!(out.is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let out = output_with_timeout(
+            std::process::Command::new("sh").args(["-c", "printf hi"]),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(out.as_deref(), Some(&b"hi"[..]));
+        let failed = output_with_timeout(
+            std::process::Command::new("sh").args(["-c", "printf hi; exit 1"]),
+            std::time::Duration::from_secs(5),
+        );
+        assert!(failed.is_none());
     }
 }

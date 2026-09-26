@@ -59,6 +59,7 @@ fn parse_desktop(path: &Path) -> Option<Item> {
     let mut hidden = false;
     let mut is_app = true;
     let mut try_exec: Option<String> = None;
+    let mut exec = String::new();
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -91,6 +92,7 @@ fn parse_desktop(path: &Path) -> Option<Item> {
             "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
             "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
             "TryExec" => try_exec = Some(value.to_string()),
+            "Exec" => exec = value.to_string(),
             _ => {}
         }
     }
@@ -103,6 +105,17 @@ fn parse_desktop(path: &Path) -> Option<Item> {
         let bin = bin.split_whitespace().next().unwrap_or(&bin);
         if !bin.is_empty() && !command_exists(bin) {
             return None;
+        }
+    }
+
+    // Search what people call the app, not only its brand: GenericName
+    // ("Web Browser") and the binary (`nvim`, `code`, `gimp`).
+    for extra in [generic.as_str(), exec_name(&exec).unwrap_or_default()] {
+        if !extra.is_empty() && !keywords.to_lowercase().contains(&extra.to_lowercase()) {
+            if !keywords.is_empty() {
+                keywords.push(' ');
+            }
+            keywords.push_str(extra);
         }
     }
 
@@ -136,6 +149,29 @@ fn parse_desktop(path: &Path) -> Option<Item> {
     })
 }
 
+/// Basename of the program an `Exec=` line runs, skipping wrappers (`env`,
+/// `flatpak`, `sh -c`, web-app launchers) whose names say nothing about the app.
+pub(crate) fn exec_name(exec: &str) -> Option<&str> {
+    let mut tokens = exec
+        .split_whitespace()
+        .filter(|t| !t.starts_with('%') && !t.contains('='));
+    let program = tokens.find(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t);
+        !matches!(base, "env" | "sh" | "bash" | "exec" | "nohup" | "setsid")
+    })?;
+    let base = program
+        .rsplit('/')
+        .next()
+        .unwrap_or(program)
+        .trim_matches('"');
+    let wrapper = matches!(
+        base,
+        "flatpak" | "snap" | "gtk-launch" | "uwsm" | "uwsm-app" | "app2unit"
+    ) || base.contains("launch")
+        || base.starts_with('-');
+    (!base.is_empty() && !wrapper).then_some(base)
+}
+
 fn command_exists(bin: &str) -> bool {
     if bin.contains('/') {
         return Path::new(bin).is_file();
@@ -152,5 +188,19 @@ mod tests {
     #[test]
     fn sh_exists() {
         assert!(command_exists("sh"));
+    }
+
+    #[test]
+    fn exec_name_is_the_real_program() {
+        use super::exec_name;
+        assert_eq!(exec_name("nvim %F"), Some("nvim"));
+        assert_eq!(exec_name("/usr/bin/code --unity-launch %F"), Some("code"));
+        assert_eq!(
+            exec_name("env GDK_BACKEND=x11 gimp-2.10 %U"),
+            Some("gimp-2.10")
+        );
+        assert_eq!(exec_name("flatpak run com.spotify.Client"), None);
+        assert_eq!(exec_name("omarchy-launch-webapp https://hey.com"), None);
+        assert_eq!(exec_name(""), None);
     }
 }

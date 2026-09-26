@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — root search that reads your intent (Wave H)
+
+- **Bare words stay in root search.** `n`, `ai`, `set`, `calc`, `win`, `link`, `clip`, `notes`, `files`, `emoji`, `gif`, … used to flip Flint into a mode mid-word (typing `n` for Neovim opened Notes). A word prefix now needs its trailing space (`calc `); symbol prefixes (`?`, `;`, `=`) are unchanged, and every mode keeps its root row.
+- **Guesses no longer outrank real matches.** Emoji show in root only for an exact emoji name and below apps (`fire` → Firefox, not 🔥; `term` no longer finds 🍉 via “watermelon”); `:shortcode` still puts them first. “Run <binary>” rows sit under app matches (`vim` → Neovim). Intent typos (`lock` → clock, `theme` → time, `paint` → rain → Weather at row 0) fire only for words the catalog doesn't know, and a typo-level guess scores under title matches. The spelling corrector no longer rewrites a word that starts a catalog title (`fire` stayed “files”).
+- **File-type words defer to app names.** `code`, `text`, `doc`, `image` rank VS Code, Text Editor, Docker, Image Viewer above a file search. Fuzzy type words need five letters (`down` ≠ `mdown`, `pass` ≠ `sass`).
+- **Smarter title matching.** camelCase and digit boundaries count as words (`yt` → YouTube, `gh` → GitHub, `pass` → 1Password, `office` → LibreOffice); a contiguous run inside a title is its own tier (`vim` → Neovim); an exact keyword beats a typo of another title (`paint` → Pinta over Print Settings); apps win ties over niche commands.
+- **Apps are findable by what they are.** Desktop `GenericName` (“Web Browser”) and the `Exec` program (`nvim`, `code`) are indexed as keywords.
+- Regression tests pin row 0 for 25 everyday queries against a realistic Omarchy app set; `ranking_report` (ignored) prints the top rows for any `Q=a,b,c`.
+
+## Unreleased — seamless on any Hyprland (Wave G)
+
+- **Hide on focus loss** (default on, Settings / `set:blur`): clicking or switching to another window dismisses Flint, like Raycast. Dictation, Flint's own dialogs, and a 150 ms settle window keep it from closing by accident.
+- **Clipboard history sees every copy on Wayland.** GTK only receives clipboard changes while a Flint window is focused, so the resident daemon used to miss copies made in other apps. Flint now also runs `wl-paste --watch` (data-control: Hyprland, Sway, KDE), skips copies a password manager marks sensitive, and falls back to the GTK path where data-control is missing.
+- **Float rule works on every Hyprland config dialect.** Flint used to install its rule only through Lua `hyprctl eval` (0.55+), so older Hyprland tiled the launcher full-size. It now tries Lua, then `windowrule` v3 (0.53–0.54), then `windowrulev2`, at daemon start. `share/hyprland.conf` ships all three as commented blocks instead of active v1/v2 lines that break a 0.53+ config.
+- **Dispatches work on Hyprland 0.55 Lua configs.** Window switcher focus, layouts, quit, and launcher resize translate classic dispatcher strings to `hl.dsp.*` when the classic form is rejected, and remember which dialect worked.
+- **Typing never waits on the compositor.** Launcher resizes run on a worker thread, coalesce to the latest size, skip unchanged sizes, and target the launcher by address (never the Settings window that shares its class).
+- Off Hyprland, Flint no longer forks `hyprctl` on show and on every keystroke. The primary-selection read at show-time is one bounded `wl-paste` call (250 ms cap) instead of two unbounded ones.
+
 ## Unreleased — in-pane media (Wave F)
 
 - Preview uses `gtk4::Video` + `MediaFile` when GStreamer is present at runtime (`dlopen` of `libgstreamer-1.0.so.0`). Flint does not link GStreamer. Without it, Space/Enter still use the default player.

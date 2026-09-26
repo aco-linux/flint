@@ -137,27 +137,66 @@ pub fn write_binds_if_absent(hypr_dir: &Path) -> bool {
 pub fn install_float_rule() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let class = crate::APP_ID;
-        let width = crate::WINDOW_WIDTH;
-        let height = crate::WINDOW_HEIGHT;
-        // Match both class and initial_class: GTK can set app_id after the
-        // first commit, and static float rules only apply at map time.
-        for (name, prop) in [
-            ("flint-float", "class"),
-            ("flint-float-initial", "initial_class"),
-        ] {
-            lua_eval(&format!(
-                r#"hl.window_rule({{ name = "{name}", match = {{ {prop} = "{class}" }}, float = true, center = true, size = {{{width}, {height}}}, no_anim = true }})"#
-            ));
+        if !running() {
+            return;
         }
+        // Hyprland has shipped three rule syntaxes. Try the newest first and
+        // stop at the first one the running compositor accepts, so the rule is
+        // in place before the launcher maps on 0.55+ (Lua), 0.53–0.54 (v3
+        // `windowrule`) and older (`windowrulev2`) alike.
+        for request in float_rule_requests(crate::APP_ID, crate::WINDOW_WIDTH, crate::WINDOW_HEIGHT)
+        {
+            if request.iter().all(|command| command_ok(command)) {
+                return;
+            }
+        }
+        eprintln!("flint: Hyprland rejected every float-rule syntax; see share/hyprland.conf");
     });
 }
 
-fn lua_eval(code: &str) {
-    if command_ok(&format!("eval {code}")) {
-        return;
-    }
-    let _ = Command::new("hyprctl").args(["eval", code]).status();
+/// One entry per Hyprland config dialect, newest first. Each entry is the list
+/// of socket commands that together float, center, size and un-animate Flint.
+/// Class and initial class are both matched: GTK can set app_id after the
+/// first commit, and static rules only apply at map time.
+pub(crate) fn float_rule_requests(class: &str, width: i32, height: i32) -> Vec<Vec<String>> {
+    let regex = format!("^({})$", class.replace('.', "\\."));
+    // Lua string literals need the regex backslash escaped once more.
+    let lua_regex = regex.replace('\\', "\\\\");
+    let lua = [("flint-float", "class"), ("flint-float-initial", "initial_class")]
+        .iter()
+        .map(|(name, prop)| {
+            format!(
+                r#"eval hl.window_rule({{ name = "{name}", match = {{ {prop} = "{lua_regex}" }}, float = true, center = true, size = {{{width}, {height}}}, no_anim = true }})"#
+            )
+        })
+        .collect();
+    let v3 = ["class", "initial_class"]
+        .iter()
+        .map(|prop| {
+            format!(
+                "keyword windowrule match:{prop} {regex}, float on, center on, size {width} {height}, no_anim on"
+            )
+        })
+        .collect();
+    let v2 = ["class", "initialClass"]
+        .iter()
+        .flat_map(|prop| {
+            [
+                "float",
+                "center",
+                &format!("size {width} {height}"),
+                "noanim",
+            ]
+            .map(|effect| format!("keyword windowrulev2 {effect}, {prop}:{regex}"))
+        })
+        .collect();
+    vec![lua, v3, v2]
+}
+
+/// True when a Hyprland instance socket is reachable. Everything else in this
+/// module is a no-op without one, so GNOME / KDE / Sway never fork `hyprctl`.
+pub fn running() -> bool {
+    command_socket_path().is_some()
 }
 
 fn command_ok(command: &str) -> bool {
@@ -286,40 +325,159 @@ pub fn focused_window() -> Option<(String, String)> {
     target_client(&clients, None).map(|c| (c.class.clone(), c.title.clone()))
 }
 
+/// Size the launcher on the compositor side. Runs on a worker thread and keeps
+/// only the latest request, so typing never waits on a Hyprland round-trip and
+/// a burst of keystrokes costs one resize, not one per key.
 pub fn resize_launcher(width: i32, height: i32) {
-    let width = width.max(320);
-    let height = height.max(240);
-    let clients = clients();
-    if let Some(client) = clients
-        .iter()
-        .find(|c| c.mapped && !c.hidden && is_launcher_class(&c.class) && !c.address.is_empty())
-    {
-        let _ = dispatch(&format!(
-            "resizewindowpixel exact {width} {height},address:{}",
-            client.address
-        ));
-        return;
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(i32, i32)>>> =
+        std::sync::OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        if !running() {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(i32, i32)>();
+        thread::spawn(move || {
+            let mut last = None;
+            while let Ok(mut size) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    size = newer;
+                }
+                // Forget the size when the launcher is not mapped: Hyprland's
+                // map-time rule resets it, so the next request must go through.
+                if last != Some(size) {
+                    last = resize_now(size.0, size.1).then_some(size);
+                }
+            }
+        });
+        Some(tx)
+    });
+    if let Some(tx) = worker {
+        let _ = tx.send((width.max(320), height.max(240)));
     }
-    let _ = dispatch(&format!(
-        "resizewindowpixel exact {width} {height},class:{}",
-        crate::APP_ID
-    ));
 }
 
+fn resize_now(width: i32, height: i32) -> bool {
+    // Match by address, never by class: Settings shares the launcher's app id,
+    // and a class selector would resize whichever of the two Hyprland finds first.
+    let clients = clients();
+    let Some(client) = launcher_client(&clients) else {
+        return false;
+    };
+    dispatch(&format!(
+        "resizewindowpixel exact {width} {height},address:{}",
+        client.address
+    ))
+}
+
+pub(crate) fn launcher_client(clients: &[Client]) -> Option<&Client> {
+    clients.iter().find(|c| {
+        c.mapped
+            && !c.hidden
+            && is_launcher_class(&c.class)
+            && c.title == "Flint"
+            && !c.address.is_empty()
+    })
+}
+
+/// Which dispatch syntax the running Hyprland accepted last:
+/// 0 = unknown, 1 = classic `dispatch name args`, 2 = Lua (`hl.dsp.*`, 0.55+).
+static DIALECT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Run a classic dispatcher spec (`focuswindow address:0x…`). On Hyprland 0.55+
+/// with a Lua config the classic syntax is rejected, so the spec is translated
+/// to the matching `hl.dsp.*` call. The dialect that worked is remembered so
+/// later calls take one round-trip.
 pub(crate) fn dispatch(spec: &str) -> bool {
-    if command_ok(&format!("dispatch {spec}")) {
-        return true;
+    use std::sync::atomic::Ordering;
+    if !running() {
+        return false;
     }
-    Command::new("hyprctl")
-        .arg("dispatch")
-        .arg("--")
-        .args(spec.split_whitespace())
-        .status()
-        .ok()
-        .is_some_and(|s| s.success())
+    let classic = format!("dispatch {spec}");
+    let lua = lua_dispatch(spec).map(|call| format!("eval hl.dispatch({call})"));
+    let order: [Option<&String>; 2] = if DIALECT.load(Ordering::Relaxed) == 2 {
+        [lua.as_ref(), Some(&classic)]
+    } else {
+        [Some(&classic), lua.as_ref()]
+    };
+    for command in order.into_iter().flatten() {
+        if command_ok(command) {
+            let dialect = if command == &classic { 1 } else { 2 };
+            DIALECT.store(dialect, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
+/// Translate the classic dispatchers Flint uses into Hyprland 0.55 Lua calls.
+/// Unknown dispatchers return `None` and are only tried in classic form.
+pub(crate) fn lua_dispatch(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    let (name, args) = spec.split_once(char::is_whitespace).unwrap_or((spec, ""));
+    let args = args.trim();
+    // `a b c,address:0x1` → (["a","b","c"], Some("address:0x1"))
+    let (params, window) = match args.rsplit_once(',') {
+        Some((params, window)) => (params.trim(), Some(window.trim())),
+        None if args.starts_with("address:") || args.starts_with("class:") => ("", Some(args)),
+        None => (args, None),
+    };
+    let words: Vec<&str> = params.split_whitespace().collect();
+    let win = |extra: &str| -> String {
+        let mut fields = Vec::new();
+        if let Some(window) = window {
+            fields.push(format!("window = {}", lua_str(window)));
+        }
+        if !extra.is_empty() {
+            fields.push(extra.to_string());
+        }
+        format!("{{ {} }}", fields.join(", "))
+    };
+    let int = |s: &str| s.parse::<i64>().ok();
+    Some(match (name, words.as_slice()) {
+        ("focuswindow", []) => format!("hl.dsp.focus({})", win("")),
+        ("closewindow", []) => format!("hl.dsp.window.close({})", win("")),
+        ("setfloating", []) => format!("hl.dsp.window.float({})", win("action = \"enable\"")),
+        ("togglefloating", []) => format!("hl.dsp.window.float({})", win("action = \"toggle\"")),
+        ("resizewindowpixel", ["exact", w, h]) => format!(
+            "hl.dsp.window.resize({})",
+            win(&format!("x = {}, y = {}", int(w)?, int(h)?))
+        ),
+        ("movewindowpixel", ["exact", x, y]) => format!(
+            "hl.dsp.window.move({})",
+            win(&format!("x = {}, y = {}", int(x)?, int(y)?))
+        ),
+        ("movewindow", [monitor]) => {
+            let monitor = monitor.strip_prefix("mon:")?;
+            format!(
+                "hl.dsp.window.move({})",
+                win(&format!("monitor = {}", lua_str(monitor)))
+            )
+        }
+        ("fullscreenstate", [internal, client]) => format!(
+            "hl.dsp.window.fullscreen_state({})",
+            win(&format!(
+                "internal = {}, client = {}",
+                int(internal)?,
+                int(client)?
+            ))
+        ),
+        ("fullscreen", ["1"]) => {
+            format!("hl.dsp.window.fullscreen({})", win("mode = \"maximized\""))
+        }
+        ("fullscreen", [] | ["0"]) => format!("hl.dsp.window.fullscreen({})", win("")),
+        _ => return None,
+    })
+}
+
+fn lua_str(value: &str) -> String {
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
 }
 
 pub(crate) fn keyword(spec: &str) -> bool {
+    if !running() {
+        return false;
+    }
     if command_ok(&format!("keyword {spec}")) {
         return true;
     }
@@ -411,6 +569,9 @@ pub fn resolution_items() -> Vec<Item> {
 }
 
 fn json_cmd(socket: &str, hyprctl_args: &[&str]) -> Vec<u8> {
+    if !running() {
+        return Vec::new();
+    }
     if let Some(bytes) = command_socket_json(socket) {
         return bytes;
     }
@@ -514,10 +675,101 @@ fn guess_icon(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_monitor_keyword, is_launcher_class, is_window_event, neighbor_monitor,
-        parse_clients, parse_mode, parse_monitors, resolution_items_from, should_restore_media,
-        target_client,
+        float_rule_requests, format_monitor_keyword, is_launcher_class, is_window_event,
+        launcher_client, lua_dispatch, neighbor_monitor, parse_clients, parse_mode, parse_monitors,
+        resolution_items_from, should_restore_media, target_client,
     };
+
+    #[test]
+    fn float_rule_covers_lua_v3_and_v2_dialects() {
+        let requests = float_rule_requests("dev.flint.launcher", 980, 400);
+        assert_eq!(requests.len(), 3, "Lua, windowrule v3, windowrulev2");
+        let lua = &requests[0];
+        assert!(lua.iter().all(|c| c.starts_with("eval hl.window_rule(")));
+        assert!(lua[0].contains(r#"class = "^(dev\\.flint\\.launcher)$""#));
+        assert!(lua[1].contains("initial_class ="));
+        assert!(lua[0].contains("size = {980, 400}") && lua[0].contains("no_anim = true"));
+        assert_eq!(
+            requests[1][0],
+            r"keyword windowrule match:class ^(dev\.flint\.launcher)$, float on, center on, size 980 400, no_anim on"
+        );
+        assert!(requests[1][1].contains("match:initial_class "));
+        assert!(
+            requests[2].contains(
+                &r"keyword windowrulev2 float, class:^(dev\.flint\.launcher)$".to_string()
+            )
+        );
+        assert!(
+            requests[2].contains(
+                &r"keyword windowrulev2 size 980 400, initialClass:^(dev\.flint\.launcher)$"
+                    .to_string()
+            )
+        );
+        assert!(
+            requests[2]
+                .iter()
+                .any(|c| c.starts_with("keyword windowrulev2 noanim,"))
+        );
+    }
+
+    #[test]
+    fn classic_dispatchers_translate_to_lua() {
+        assert_eq!(
+            lua_dispatch("focuswindow address:0xabc").as_deref(),
+            Some(r#"hl.dsp.focus({ window = "address:0xabc" })"#)
+        );
+        assert_eq!(
+            lua_dispatch("closewindow address:0x1").as_deref(),
+            Some(r#"hl.dsp.window.close({ window = "address:0x1" })"#)
+        );
+        assert_eq!(
+            lua_dispatch("resizewindowpixel exact 980 612,address:0x1").as_deref(),
+            Some(r#"hl.dsp.window.resize({ window = "address:0x1", x = 980, y = 612 })"#)
+        );
+        assert_eq!(
+            lua_dispatch("movewindowpixel exact 10 -20,address:0x1").as_deref(),
+            Some(r#"hl.dsp.window.move({ window = "address:0x1", x = 10, y = -20 })"#)
+        );
+        assert_eq!(
+            lua_dispatch("setfloating address:0x1").as_deref(),
+            Some(r#"hl.dsp.window.float({ window = "address:0x1", action = "enable" })"#)
+        );
+        assert_eq!(
+            lua_dispatch("movewindow mon:DP-1,address:0x1").as_deref(),
+            Some(r#"hl.dsp.window.move({ window = "address:0x1", monitor = "DP-1" })"#)
+        );
+        assert_eq!(
+            lua_dispatch("movewindow mon:+1").as_deref(),
+            Some(r#"hl.dsp.window.move({ monitor = "+1" })"#)
+        );
+        assert_eq!(
+            lua_dispatch("fullscreenstate 1 0").as_deref(),
+            Some(r#"hl.dsp.window.fullscreen_state({ internal = 1, client = 0 })"#)
+        );
+        assert_eq!(
+            lua_dispatch("fullscreen 1").as_deref(),
+            Some(r#"hl.dsp.window.fullscreen({ mode = "maximized" })"#)
+        );
+        assert!(lua_dispatch("resizewindowpixel exact wide 1,address:0x1").is_none());
+        assert!(
+            lua_dispatch("exec rm -rf ~").is_none(),
+            "unknown dispatchers stay classic-only"
+        );
+    }
+
+    #[test]
+    fn launcher_client_skips_settings_window() {
+        let clients = parse_clients(
+            br#"[
+                {"address":"0x1","class":"dev.flint.launcher","title":"Flint Settings","mapped":true},
+                {"address":"0x2","class":"dev.flint.launcher","title":"Flint","mapped":true}
+            ]"#,
+        );
+        assert_eq!(
+            launcher_client(&clients).map(|c| c.address.as_str()),
+            Some("0x2")
+        );
+    }
 
     #[test]
     fn hyprland_snippet_floats_a_resizable_launcher() {
