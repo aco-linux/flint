@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — root search that reads your intent (Wave H)
+
+- **Bare words stay in root search.** `n`, `ai`, `set`, `calc`, `win`, `link`, `clip`, `notes`, `files`, `emoji`, `gif`, … used to flip Flint into a mode mid-word (typing `n` for Neovim opened Notes). A word prefix now needs its trailing space (`calc `); symbol prefixes (`?`, `;`, `=`) are unchanged, and every mode keeps its root row.
+- **Guesses no longer outrank real matches.** Emoji show in root only for an exact emoji name and below apps (`fire` → Firefox, not 🔥; `term` no longer finds 🍉 via “watermelon”); `:shortcode` still puts them first. “Run <binary>” rows sit under app matches (`vim` → Neovim). Intent typos (`lock` → clock, `theme` → time, `paint` → rain → Weather at row 0) fire only for words the catalog doesn't know, and a typo-level guess scores under title matches. The spelling corrector no longer rewrites a word that starts a catalog title (`fire` stayed “files”).
+- **File-type words defer to app names.** `code`, `text`, `doc`, `image` rank VS Code, Text Editor, Docker, Image Viewer above a file search. Fuzzy type words need five letters (`down` ≠ `mdown`, `pass` ≠ `sass`).
+- **Smarter title matching.** camelCase and digit boundaries count as words (`yt` → YouTube, `gh` → GitHub, `pass` → 1Password, `office` → LibreOffice); a contiguous run inside a title is its own tier (`vim` → Neovim); an exact keyword beats a typo of another title (`paint` → Pinta over Print Settings); apps win ties over niche commands.
+- **Apps are findable by what they are.** Desktop `GenericName` (“Web Browser”) and the `Exec` program (`nvim`, `code`) are indexed as keywords.
+- Regression tests pin row 0 for 25 everyday queries against a realistic Omarchy app set; `ranking_report` (ignored) prints the top rows for any `Q=a,b,c`.
+
 ## Unreleased — seamless on any Hyprland (Wave G)
 
 - **Hide on focus loss** (default on, Settings / `set:blur`): clicking or switching to another window dismisses Flint, like Raycast. Dictation, Flint's own dialogs, and a 150 ms settle window keep it from closing by accident.

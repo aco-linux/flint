@@ -128,9 +128,13 @@ pub fn resolve_with(query: &str, extra_lexicon: &[&str]) -> Meaning {
 
     let tokens = tokenize(&q);
     let single = tokens.len() <= 1;
+    // A word the catalog already knows (`lock` in "Lock screen", `paint` in
+    // Pinta's keywords, `theme` in "Theme switcher") is not a misspelling of
+    // an intent word, so it must not turn into clock / rain / time.
+    let allow_typo = !is_known_word(&q, extra_lexicon);
 
     for (word, kind, min_len) in INTENTS {
-        if let Some(score) = match_intent(&q, &tokens, word, *min_len, single) {
+        if let Some(score) = match_intent(&q, &tokens, word, *min_len, single, allow_typo) {
             meaning.intents.push(Hit {
                 kind: *kind,
                 score,
@@ -169,7 +173,9 @@ pub fn resolve_with(query: &str, extra_lexicon: &[&str]) -> Meaning {
         .sort_by_key(|hit| std::cmp::Reverse(hit.score));
     meaning.intents.dedup_by(|a, b| a.kind == b.kind);
 
-    if meaning.corrected.is_none() && q.chars().count() >= 4 && single {
+    // Only correct words nothing in the catalog starts with: `fire` is on its
+    // way to Firefox, not a misspelling of "files".
+    if meaning.corrected.is_none() && q.chars().count() >= 4 && single && allow_typo {
         meaning.corrected =
             swap_in_lexicon(&q, extra_lexicon).or_else(|| suggest(&q, extra_lexicon));
     }
@@ -237,9 +243,10 @@ fn match_intent(
     word: &str,
     min_len: usize,
     single: bool,
+    allow_typo: bool,
 ) -> Option<u32> {
     if single {
-        return match_word(query, word, min_len);
+        return match_word(query, word, min_len, allow_typo);
     }
     if WHOLE_ONLY.contains(&word) {
         return None;
@@ -277,7 +284,21 @@ fn tokenize(query: &str) -> Vec<String> {
     out
 }
 
-fn match_word(query: &str, word: &str, min_len: usize) -> Option<u32> {
+/// Scores at or above this come from an exact word or a prefix of one; below
+/// it the hit is only an edit-distance guess and must not claim a top row.
+pub const CONFIDENT: u32 = 9_000;
+
+fn is_known_word(query: &str, extra_lexicon: &[&str]) -> bool {
+    if query.chars().count() < 3 || query.contains(char::is_whitespace) {
+        return false;
+    }
+    LEXICON.iter().chain(extra_lexicon.iter()).any(|word| {
+        word.get(..query.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(query))
+    })
+}
+
+fn match_word(query: &str, word: &str, min_len: usize, allow_typo: bool) -> Option<u32> {
     if query.len() < min_len {
         return None;
     }
@@ -290,6 +311,9 @@ fn match_word(query: &str, word: &str, min_len: usize) -> Option<u32> {
     }
     if query.starts_with(word) && word.len() >= min_len {
         return Some(9_000);
+    }
+    if !allow_typo {
+        return None;
     }
     let distance = damerau(query, word);
     if distance == 1 && query.len() >= 4 {
