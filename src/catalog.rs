@@ -1089,6 +1089,12 @@ impl Catalog {
                 s.general.context_aware,
                 "hyprland focused window class clipboard",
             ),
+            setting_toggle(
+                "blur",
+                "Hide on focus loss",
+                s.general.hide_on_blur,
+                "blur dismiss click away unfocus close raycast",
+            ),
             setting_cycle(
                 "web",
                 "Web search provider",

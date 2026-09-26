@@ -56,6 +56,10 @@ pub struct General {
     /// when Flint opens. Off disables that and the 10s clipboard chips.
     #[serde(default = "default_true")]
     pub context_aware: bool,
+    /// Hide the launcher when another window takes focus, like Raycast.
+    /// Dictation and Flint's own dialogs keep it open.
+    #[serde(default = "default_true")]
+    pub hide_on_blur: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +173,7 @@ impl Default for General {
             allow_mcp: false,
             allow_extensions: false,
             context_aware: true,
+            hide_on_blur: true,
         }
     }
 }
@@ -416,6 +421,15 @@ impl Settings {
                     "Context-aware search ON — focused window class ranks matching items"
                 } else {
                     "Context-aware search off — no window class or 10s clipboard chips"
+                }
+                .into()
+            }
+            "set:blur" => {
+                self.general.hide_on_blur = !self.general.hide_on_blur;
+                if self.general.hide_on_blur {
+                    "Hide on focus loss ON — clicking another window dismisses Flint"
+                } else {
+                    "Hide on focus loss off — Flint stays open until Esc or Alt+Space"
                 }
                 .into()
             }
@@ -779,6 +793,15 @@ mod tests {
         assert!(s.files.system_wide);
         assert!(s.files.max_results >= 80);
         assert!(s.general.max_results > 12);
+    }
+
+    #[test]
+    fn missing_hide_on_blur_defaults_on() {
+        let s: Settings = serde_json::from_str(r#"{"general":{"autostart":true}}"#).unwrap();
+        assert!(s.general.hide_on_blur);
+        let mut s = s;
+        let _ = s.apply("set:blur", "");
+        assert!(!s.general.hide_on_blur);
     }
 
     #[test]

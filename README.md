@@ -6,15 +6,18 @@ Flint 0.4 is a public, local-first release. It includes the launcher and product
 
 ![Flint](share/flint.png)
 
-Flint stays resident: the first launch keeps a daemon so clipboard history, notes, dictation, and Ask AI stay warm.
+Flint stays resident: the first launch keeps a daemon so clipboard history, notes, dictation, and Ask AI stay warm. On Wayland, clipboard history listens with `wl-paste --watch` (install `wl-clipboard`) so it records copies made in other apps, not only while Flint is focused.
 
 Flint opens as a normal desktop window. Under Hyprland it floats centered at
 980×400 on the first frame (`no_anim` so it does not tile large then shrink),
 then grows with the results (weather card, agenda, GIFs, web results, Ask
 transcript) up to about 980×900. It stays resizable, with a title bar; closing
-the window hides it while the resident process remains warm. Copy
-[`share/hyprland.conf`](share/hyprland.conf) for the compositor rules, or let
-Flint install the same float rule at daemon start.
+the window hides it while the resident process remains warm. Like Raycast, it
+also hides when another window takes focus (**Hide on focus loss**, `set:blur`).
+Flint installs its float rule at daemon start in whichever syntax your Hyprland
+speaks (Lua 0.55+, `windowrule` 0.53–0.54, or `windowrulev2`);
+[`share/hyprland.conf`](share/hyprland.conf) has all three if you prefer a
+static rule.
 
 ## Install
 

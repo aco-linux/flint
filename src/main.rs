@@ -97,6 +97,7 @@ fn main() {
         if shell.borrow().is_none() {
             paths::ensure();
             hypr::install_binds_snippet();
+            hypr::install_float_rule();
             clipboard::watch(clips.clone());
             std::thread::spawn(models::warm);
             let catalog = Catalog::load(clips.clone(), settings.clone());

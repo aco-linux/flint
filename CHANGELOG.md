@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — seamless on any Hyprland (Wave G)
+
+- **Hide on focus loss** (default on, Settings / `set:blur`): clicking or switching to another window dismisses Flint, like Raycast. Dictation, Flint's own dialogs, and a 150 ms settle window keep it from closing by accident.
+- **Clipboard history sees every copy on Wayland.** GTK only receives clipboard changes while a Flint window is focused, so the resident daemon used to miss copies made in other apps. Flint now also runs `wl-paste --watch` (data-control: Hyprland, Sway, KDE), skips copies a password manager marks sensitive, and falls back to the GTK path where data-control is missing.
+- **Float rule works on every Hyprland config dialect.** Flint used to install its rule only through Lua `hyprctl eval` (0.55+), so older Hyprland tiled the launcher full-size. It now tries Lua, then `windowrule` v3 (0.53–0.54), then `windowrulev2`, at daemon start. `share/hyprland.conf` ships all three as commented blocks instead of active v1/v2 lines that break a 0.53+ config.
+- **Dispatches work on Hyprland 0.55 Lua configs.** Window switcher focus, layouts, quit, and launcher resize translate classic dispatcher strings to `hl.dsp.*` when the classic form is rejected, and remember which dialect worked.
+- **Typing never waits on the compositor.** Launcher resizes run on a worker thread, coalesce to the latest size, skip unchanged sizes, and target the launcher by address (never the Settings window that shares its class).
+- Off Hyprland, Flint no longer forks `hyprctl` on show and on every keystroke. The primary-selection read at show-time is one bounded `wl-paste` call (250 ms cap) instead of two unbounded ones.
+
 ## Unreleased — in-pane media (Wave F)
 
 - Preview uses `gtk4::Video` + `MediaFile` when GStreamer is present at runtime (`dlopen` of `libgstreamer-1.0.so.0`). Flint does not link GStreamer. Without it, Space/Enter still use the default player.

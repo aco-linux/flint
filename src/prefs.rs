@@ -369,6 +369,18 @@ fn page_general(settings: &Rc<RefCell<Settings>>) -> Box {
             }
         },
     ));
+    card.append(&switch_row(
+        "Hide on focus loss",
+        "Dismiss Flint when you click or switch to another window, like Raycast. Dictation and Flint's own dialogs keep it open.",
+        settings.borrow().general.hide_on_blur,
+        {
+            let s = s.clone();
+            move |on| {
+                s.borrow_mut().general.hide_on_blur = on;
+                s.borrow().save();
+            }
+        },
+    ));
     let names = [
         "DuckDuckGo HTML",
         "Instant Answer JSON",
