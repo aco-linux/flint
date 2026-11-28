@@ -68,24 +68,31 @@ const TIER_APP_IN_TYPE_SEARCH: u32 = 8_000;
 const TIER_WEB_INTENT: u32 = 12_000;
 const TIER_WEB_ASK: u32 = 8_000;
 const TIER_WEB_FALLBACK: u32 = 400;
-const TIER_PATH: u32 = 12_000;
+const TIER_PATH: u32 = 2_000;
 const TIER_GIF: u32 = 65_000;
 const TIER_TIME: u32 = 60_000;
 
 const TITLE_EXACT: u32 = 10_000;
 const TITLE_PREFIX: u32 = 4_000;
+const MULTI_TOKEN_ORDERED: u32 = 3_400;
+const MULTI_TOKEN_ANY: u32 = 2_800;
 const TITLE_WORD_OR_INITIALS: u32 = 2_500;
+const KEYWORD_EXACT: u32 = 2_000;
+const MULTI_TOKEN_MIXED: u32 = 1_900;
 const KEYWORD_PREFIX: u32 = 1_500;
 const TYPO_CAP: u32 = 2_400;
 
-/// Precomputed lowercase fields so `rank` never calls `to_lowercase` per keystroke.
+/// Precomputed lowercase, CamelCase subwords, compact form, and keyword tokens
+/// so `rank` never allocates or re-splits strings per keystroke.
 #[derive(Clone, Debug)]
 struct IndexEntry {
     title_lc: String,
+    title_compact: String,
     words: Vec<String>,
+    subwords: Vec<String>,
     initials: String,
     keywords: String,
-    keywords_lc: String,
+    kw_words: Vec<String>,
     subtitle_lc: String,
     alias_lc: String,
 }
@@ -93,12 +100,14 @@ struct IndexEntry {
 impl IndexEntry {
     fn from_item(item: &Item, alias: Option<&str>) -> Self {
         let title_lc = item.title.to_lowercase();
+        let title_compact: String = title_lc.chars().filter(|c| c.is_alphanumeric()).collect();
         let words: Vec<String> = title_lc
-            .split(|c: char| !c.is_ascii_alphanumeric())
+            .split(|c: char| !c.is_alphanumeric())
             .filter(|word| !word.is_empty())
             .map(str::to_string)
             .collect();
-        let initials: String = words
+        let subwords = split_camel_subwords(&item.title);
+        let initials: String = subwords
             .iter()
             .filter_map(|word| word.chars().next())
             .collect();
@@ -113,16 +122,58 @@ impl IndexEntry {
             format!("{} {alias_lc}", item.keywords)
         };
         let keywords_lc = keywords.to_lowercase();
+        let mut kw_words = Vec::new();
+        for tok in keywords_lc.split(|c: char| !c.is_alphanumeric()) {
+            if !tok.is_empty() && !kw_words.iter().any(|w| w == tok) {
+                kw_words.push(tok.to_string());
+            }
+        }
         Self {
             title_lc,
+            title_compact,
             words,
+            subwords,
             initials,
             keywords,
-            keywords_lc,
+            kw_words,
             subtitle_lc: item.subtitle.to_lowercase(),
             alias_lc,
         }
     }
+}
+
+/// Split titles on whitespace, punctuation, and CamelCase boundaries BEFORE lowercasing:
+/// `"WezTerm"` → `["wez", "term"]`, `"VSCode"` → `["vs", "code"]`, `"GitHub"` → `["git", "hub"]`.
+fn split_camel_subwords(title: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = title.chars().collect();
+    let mut buf = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if !ch.is_alphanumeric() {
+            if !buf.is_empty() {
+                out.push(std::mem::take(&mut buf));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|idx| chars[idx]);
+        let next = chars.get(i + 1).copied();
+        let boundary = !buf.is_empty()
+            && ch.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_uppercase())
+                    && next.is_some_and(|n| n.is_lowercase())));
+        if boundary {
+            out.push(std::mem::take(&mut buf));
+        }
+        for lower in ch.to_lowercase() {
+            buf.push(lower);
+        }
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
 }
 
 pub struct Catalog {
@@ -188,7 +239,17 @@ impl Catalog {
         let custom_layouts = crate::layout::custom_items();
         let windows = hypr::load_windows();
         let mut index = HashMap::new();
-        let mut lexicon = files::type_words();
+        let mut lex_seen = std::collections::HashSet::new();
+        let mut lexicon = Vec::new();
+        let mut push_lex = |word: &str| {
+            let w = word.trim().to_ascii_lowercase();
+            if w.len() >= 4 && lex_seen.insert(w.clone()) {
+                lexicon.push(w);
+            }
+        };
+        for word in files::type_words() {
+            push_lex(&word);
+        }
         for item in apps
             .iter()
             .chain(commands.iter())
@@ -201,15 +262,13 @@ impl Catalog {
                 item.id.clone(),
                 IndexEntry::from_item(item, aliases.get(&item.id)),
             );
-            lexicon.push(item.title.clone());
+            push_lex(&item.title);
             for part in item
                 .title
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .chain(item.keywords.split_whitespace())
             {
-                if part.len() >= 4 {
-                    lexicon.push(part.to_string());
-                }
+                push_lex(part);
             }
         }
         for link in &quicklinks {
@@ -242,6 +301,23 @@ impl Catalog {
             clips,
             settings,
         }
+    }
+
+    /// Re-scan desktop entries after an app/webapp install or removal.
+    pub fn reload_apps(&mut self) {
+        let next = desktop::load_apps();
+        {
+            let aliases = self.aliases.borrow();
+            let mut index = self.index.borrow_mut();
+            index.retain(|id, _| !id.starts_with("app:"));
+            for item in &next {
+                index.insert(
+                    item.id.clone(),
+                    IndexEntry::from_item(item, aliases.get(&item.id)),
+                );
+            }
+        }
+        self.apps = next;
     }
 
     /// Re-scan installed extension commands after a store install.
@@ -347,6 +423,10 @@ impl Catalog {
         *self.context.borrow_mut() = ctx;
     }
 
+    pub fn set_context_primary(&self, text: String) {
+        self.context.borrow_mut().primary = Some(text);
+    }
+
     fn context_aware(&self) -> bool {
         self.settings.borrow().general.context_aware
     }
@@ -418,10 +498,10 @@ impl Catalog {
 
         let file_query = files::parse_query(query);
         let type_search = file_query.is_type_search();
-        let file_heavy = type_search || file_query.path_like || file_query.explicit;
+        let strict_type_search = type_search && files::is_unambiguous_type_word(query, &file_query);
+        let file_heavy = strict_type_search || file_query.path_like || file_query.explicit;
 
-        let lexicon: Vec<&str> = self.lexicon.iter().map(String::as_str).collect();
-        let meaning = intent::resolve_with(query, &lexicon);
+        let meaning = intent::resolve_with_owned(query, &self.lexicon);
         let complete_calc = calc::root_item(query);
 
         if let Some(item) = crate::focus::live_item() {
@@ -553,7 +633,12 @@ impl Catalog {
 
         if type_search {
             let label = file_query.type_label.as_deref().unwrap_or("Files");
-            results.push(Scored::new(files_searching_item(label), TIER_FILE_TYPE));
+            let tier = if strict_type_search {
+                TIER_FILE_TYPE
+            } else {
+                1_200
+            };
+            results.push(Scored::new(files_searching_item(label), tier));
         }
 
         let now = usage::now_secs();
@@ -561,7 +646,12 @@ impl Catalog {
         let installed = self.installed.borrow();
         let mut matcher = self.matcher.borrow_mut();
         let mut nucleo_buf = self.nucleo_buf.borrow_mut();
-        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let pq = PreparedQuery::new(query);
+        let prepared_expansions: Vec<PreparedQuery> = meaning
+            .expansions
+            .iter()
+            .map(|exp| PreparedQuery::new(exp))
+            .collect();
         let aliases = self.aliases.borrow();
         let favs = self.favorites.borrow();
         let qlinks: Vec<Item> = self
@@ -574,9 +664,16 @@ impl Catalog {
         let index = self.index.borrow();
         let app_tags = self.app_tags.borrow();
         let ctx_class = self.context_class();
-        let q_lc = query.to_lowercase();
 
-        let mut pool: Vec<&Item> = Vec::new();
+        let mut pool: Vec<&Item> = Vec::with_capacity(
+            self.apps.len()
+                + self.commands.len()
+                + self.extensions.len()
+                + installed.len()
+                + windows.len()
+                + qlinks.len()
+                + custom_layouts.len(),
+        );
         pool.extend(self.apps.iter());
         pool.extend(self.commands.iter());
         pool.extend(self.extensions.iter());
@@ -600,8 +697,7 @@ impl Catalog {
                 &ctx_class,
             );
             let input = RankInput {
-                query,
-                q_lc: &q_lc,
+                pq: &pq,
                 item,
                 entry,
                 usage: &self.usage,
@@ -609,10 +705,11 @@ impl Catalog {
                 file_heavy,
                 favorite: favs.is_pinned(&item.id),
             };
-            if let Some(score) = rank(&mut matcher, &pattern, &mut nucleo_buf, input) {
+            if let Some(score) = rank(&mut matcher, &mut nucleo_buf, input) {
                 ranked.push((score.saturating_add(app_bonus), item));
-            } else if let Some(score) =
-                rank_expansions(&mut matcher, &mut nucleo_buf, &meaning.expansions, input)
+            } else if !prepared_expansions.is_empty()
+                && let Some(score) =
+                    rank_expansions(&mut matcher, &mut nucleo_buf, &prepared_expansions, input)
             {
                 ranked.push((score.saturating_add(app_bonus), item));
             }
@@ -625,11 +722,9 @@ impl Catalog {
                 let owned = IndexEntry::from_item(&item, aliases.get(&item.id));
                 let score = rank(
                     &mut matcher,
-                    &pattern,
                     &mut nucleo_buf,
                     RankInput {
-                        query,
-                        q_lc: &q_lc,
+                        pq: &pq,
                         item: &item,
                         entry: &owned,
                         usage: &self.usage,
@@ -651,7 +746,7 @@ impl Catalog {
         drop(matcher);
         drop(windows);
 
-        if type_search {
+        if strict_type_search {
             for row in &mut results {
                 if matches!(
                     row.item.kind,
@@ -719,7 +814,7 @@ impl Catalog {
     fn apply_learned_choice(&self, query: &str, now: u64, results: &mut Vec<Scored>) {
         let class = self.context_class();
         let hit = choices::best_class(&self.choice_ctx, &class, query)
-            .or_else(|| choices::best(&self.choices, query));
+            .or_else(|| choices::best_at(&self.choices, query, now));
         let Some((id, rec)) = hit else {
             return;
         };
@@ -1082,6 +1177,12 @@ impl Catalog {
                 "Allow MCP tool listing",
                 s.general.allow_mcp,
                 "mcp npx spawn tools",
+            ),
+            setting_toggle(
+                "omarchy-theme",
+                "Follow Omarchy theme",
+                s.general.follow_omarchy_theme,
+                "omarchy theme colors light dark rounding hyprland palette",
             ),
             setting_toggle(
                 "context",
@@ -1841,11 +1942,7 @@ pub fn live_extras(
     };
     let mut matcher = Matcher::new(Config::DEFAULT);
     let mut nucleo_buf = Vec::new();
-    let pattern = Pattern::parse(
-        if q.is_empty() { "file" } else { &q },
-        CaseMatching::Smart,
-        Normalization::Smart,
-    );
+    let pq = PreparedQuery::new(if q.is_empty() { "file" } else { &q });
     let items = if q.is_empty() {
         files::recent(
             40,
@@ -1867,15 +1964,7 @@ pub fn live_extras(
         if let Action::OpenPath(path) | Action::PlayMedia { path } = &item.action {
             live.fill_snippet(path);
         }
-        let score = rank_file(
-            &mut matcher,
-            &pattern,
-            &mut nucleo_buf,
-            &q,
-            &item,
-            usage,
-            now,
-        );
+        let score = rank_file(&mut matcher, &pq, &mut nucleo_buf, &q, &item, usage, now);
         extras.files.push(Scored::with_live(item, score, live));
     }
     extras
@@ -2093,8 +2182,12 @@ fn score_pool(
     }
     let titles: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
     let meaning = intent::resolve_with(query, &titles);
-    let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let q_lc = query.to_lowercase();
+    let pq = PreparedQuery::new(query);
+    let prepared_expansions: Vec<PreparedQuery> = meaning
+        .expansions
+        .iter()
+        .map(|exp| PreparedQuery::new(exp))
+        .collect();
     let now = usage::now_secs();
     let mut ranked: Vec<(u32, &Item)> = Vec::new();
     for item in items {
@@ -2107,8 +2200,7 @@ fn score_pool(
             }
         };
         let input = RankInput {
-            query,
-            q_lc: &q_lc,
+            pq: &pq,
             item,
             entry,
             usage: usage_map,
@@ -2116,9 +2208,11 @@ fn score_pool(
             file_heavy: false,
             favorite: favs.is_pinned(&item.id),
         };
-        if let Some(score) = rank(matcher, &pattern, buf, input) {
+        if let Some(score) = rank(matcher, buf, input) {
             ranked.push((score, item));
-        } else if let Some(score) = rank_expansions(matcher, buf, &meaning.expansions, input) {
+        } else if !prepared_expansions.is_empty()
+            && let Some(score) = rank_expansions(matcher, buf, &prepared_expansions, input)
+        {
             ranked.push((score, item));
         }
     }
@@ -2224,10 +2318,37 @@ pub(crate) fn pin_weather_row_zero(results: &mut Vec<Scored>) {
     }
 }
 
+/// Query parsed once per search pass (never per item).
+struct PreparedQuery {
+    q_lc: String,
+    q_compact: String,
+    tokens: Vec<String>,
+    pattern: Pattern,
+}
+
+impl PreparedQuery {
+    fn new(query: &str) -> Self {
+        let trimmed = query.trim();
+        let q_lc = trimmed.to_lowercase();
+        let q_compact: String = q_lc.chars().filter(|c| c.is_alphanumeric()).collect();
+        let tokens: Vec<String> = q_lc
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
+        Self {
+            q_lc,
+            q_compact,
+            tokens,
+            pattern,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RankInput<'a> {
-    query: &'a str,
-    q_lc: &'a str,
+    pq: &'a PreparedQuery,
     item: &'a Item,
     entry: &'a IndexEntry,
     usage: &'a usage::Map,
@@ -2239,16 +2360,13 @@ struct RankInput<'a> {
 fn rank_expansions(
     matcher: &mut Matcher,
     buf: &mut Vec<char>,
-    expansions: &[String],
+    expansions: &[PreparedQuery],
     input: RankInput<'_>,
 ) -> Option<u32> {
     for expansion in expansions {
-        let expanded = Pattern::parse(expansion, CaseMatching::Smart, Normalization::Smart);
-        let exp_lc = expansion.to_lowercase();
         let mut next = input;
-        next.query = expansion;
-        next.q_lc = &exp_lc;
-        if let Some(score) = rank(matcher, &expanded, buf, next) {
+        next.pq = expansion;
+        if let Some(score) = rank(matcher, buf, next) {
             return Some(score.saturating_sub(600));
         }
     }
@@ -2256,8 +2374,8 @@ fn rank_expansions(
 }
 
 fn nucleo_norm(raw: u32, text: &str) -> u32 {
-    let len = text.chars().count().max(4) as u32;
-    raw / len
+    let len = text.chars().count() as u32;
+    raw / (4 + len / 3)
 }
 
 fn nucleo_field(matcher: &mut Matcher, pattern: &Pattern, buf: &mut Vec<char>, text: &str) -> u32 {
@@ -2271,48 +2389,114 @@ fn nucleo_field(matcher: &mut Matcher, pattern: &Pattern, buf: &mut Vec<char>, t
     nucleo_norm(raw, text)
 }
 
-fn rank(
-    matcher: &mut Matcher,
-    pattern: &Pattern,
-    buf: &mut Vec<char>,
-    input: RankInput<'_>,
-) -> Option<u32> {
-    let q_lc = input.q_lc;
+/// Multi-token title/keyword matching (e.g. `"vs code"`, `"lock scr"`, `"chrome browser"`).
+fn multi_token_tier(tokens: &[String], entry: &IndexEntry) -> u32 {
+    if tokens.len() < 2 {
+        return 0;
+    }
+    // Check ordered prefix match across CamelCase subwords (`"vis stu"` -> Visual Studio Code)
+    let mut pos = 0usize;
+    let mut all_ordered = true;
+    for tok in tokens {
+        if let Some(rel) = entry.subwords[pos..]
+            .iter()
+            .position(|w| w.starts_with(tok.as_str()))
+        {
+            pos += rel + 1;
+        } else {
+            all_ordered = false;
+            break;
+        }
+    }
+    if all_ordered {
+        return MULTI_TOKEN_ORDERED;
+    }
+    // Unordered prefix match across title subwords (`"code visual"`)
+    if tokens
+        .iter()
+        .all(|tok| entry.subwords.iter().any(|w| w.starts_with(tok.as_str())))
+    {
+        return MULTI_TOKEN_ANY;
+    }
+    // All tokens match across title subwords, keywords, or subtitle (`"chrome browser"`)
+    if tokens.iter().all(|tok| {
+        let t = tok.as_str();
+        entry.subwords.iter().any(|w| w.starts_with(t))
+            || entry.kw_words.iter().any(|w| w.starts_with(t))
+            || entry.subtitle_lc.contains(t)
+    }) {
+        return MULTI_TOKEN_MIXED;
+    }
+    0
+}
+
+fn rank(matcher: &mut Matcher, buf: &mut Vec<char>, input: RankInput<'_>) -> Option<u32> {
+    let pq = input.pq;
+    let q_lc = pq.q_lc.as_str();
+    let q_compact = pq.q_compact.as_str();
     let entry = input.entry;
 
-    let title_score = nucleo_field(matcher, pattern, buf, &input.item.title);
-    let keyword_score = nucleo_field(matcher, pattern, buf, &entry.keywords).saturating_mul(3) / 5;
-    let subtitle_score =
-        nucleo_field(matcher, pattern, buf, &entry.subtitle_lc).saturating_mul(3) / 10;
-    let nucleo = title_score.max(keyword_score).max(subtitle_score);
-
-    let typo = typo_score(q_lc, entry).map(|s| s.min(TYPO_CAP));
     let alias_hit = !entry.alias_lc.is_empty()
         && !q_lc.is_empty()
         && (entry.alias_lc == q_lc || entry.alias_lc.starts_with(q_lc));
 
-    let exact_title = !q_lc.is_empty() && entry.title_lc == q_lc;
-    let title_prefix = !q_lc.is_empty() && entry.title_lc.starts_with(q_lc);
-    let word_prefix = !q_lc.is_empty() && entry.words.iter().any(|word| word.starts_with(q_lc));
-    let initials = !q_lc.is_empty()
-        && (entry.initials == q_lc
-            || (!entry.initials.is_empty() && entry.initials.starts_with(q_lc)));
-    let keyword_hit = !q_lc.is_empty()
-        && entry
-            .keywords_lc
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == q_lc || word.starts_with(q_lc));
+    let exact_title = !q_lc.is_empty()
+        && (entry.title_lc == q_lc || (!q_compact.is_empty() && entry.title_compact == q_compact));
+    let title_prefix = !q_lc.is_empty()
+        && (entry.title_lc.starts_with(q_lc)
+            || (q_compact.len() >= 2 && entry.title_compact.starts_with(q_compact)));
+    let multi_tier = if exact_title || title_prefix {
+        0
+    } else {
+        multi_token_tier(&pq.tokens, entry)
+    };
+    let word_prefix = !q_lc.is_empty()
+        && pq.tokens.len() <= 1
+        && (entry.words.iter().any(|word| word.starts_with(q_lc))
+            || entry.subwords.iter().any(|word| word.starts_with(q_lc)));
+    let initials = !q_compact.is_empty()
+        && q_compact.len() >= 2
+        && pq.tokens.len() <= 1
+        && (entry.initials == q_compact
+            || (!entry.initials.is_empty() && entry.initials.starts_with(q_compact)));
+    let kw_exact =
+        !q_lc.is_empty() && pq.tokens.len() <= 1 && entry.kw_words.iter().any(|word| word == q_lc);
+    let kw_prefix = !kw_exact
+        && !q_lc.is_empty()
+        && pq.tokens.len() <= 1
+        && entry.kw_words.iter().any(|word| word.starts_with(q_lc));
 
     let title_tier = if exact_title {
         TITLE_EXACT
     } else if title_prefix {
         TITLE_PREFIX
+    } else if multi_tier >= MULTI_TOKEN_ANY {
+        multi_tier
     } else if word_prefix || initials {
         TITLE_WORD_OR_INITIALS
-    } else if keyword_hit {
+    } else if kw_exact {
+        KEYWORD_EXACT
+    } else if multi_tier > 0 {
+        multi_tier
+    } else if kw_prefix {
         KEYWORD_PREFIX
     } else {
         0
+    };
+
+    let title_score = nucleo_field(matcher, &pq.pattern, buf, &input.item.title);
+    let keyword_score =
+        nucleo_field(matcher, &pq.pattern, buf, &entry.keywords).saturating_mul(3) / 5;
+    let subtitle_score =
+        nucleo_field(matcher, &pq.pattern, buf, &entry.subtitle_lc).saturating_mul(3) / 10;
+    let nucleo = title_score.max(keyword_score).max(subtitle_score);
+
+    // Only run Damerau-Levenshtein typo recovery when direct/prefix/multi-token
+    // tiers did not already match cleanly.
+    let typo = if title_tier == 0 && nucleo < TYPO_CAP && pq.tokens.len() == 1 && q_lc.len() >= 4 {
+        typo_score(q_lc, entry).map(|s| s.min(TYPO_CAP))
+    } else {
+        None
     };
 
     if nucleo == 0 && typo.is_none() && !alias_hit && title_tier == 0 {
@@ -2353,27 +2537,29 @@ fn rank(
 }
 
 fn typo_score(q_lc: &str, entry: &IndexEntry) -> Option<u32> {
-    if let Some(score) = intent::title_typo_score_lc(q_lc, &entry.title_lc) {
-        return Some(score.min(TYPO_CAP));
-    }
     if intent::is_adjacent_swap(q_lc, &entry.title_lc)
         || entry
             .words
-            .first()
-            .is_some_and(|word| intent::is_adjacent_swap(q_lc, word))
+            .iter()
+            .any(|word| intent::is_adjacent_swap(q_lc, word))
     {
-        return Some(2_400);
+        return Some(TYPO_CAP);
     }
+    if let Some(score) = intent::title_typo_score_lc(q_lc, &entry.title_lc) {
+        return Some(score.min(TYPO_CAP));
+    }
+    let allowed = intent::allowed_distance(q_lc.len()) as usize;
     entry
-        .keywords_lc
-        .split_whitespace()
+        .kw_words
+        .iter()
+        .filter(|word| word.len() >= 4 && word.len().abs_diff(q_lc.len()) <= allowed)
         .find_map(|word| intent::title_typo_score_lc(q_lc, word))
         .map(|score| score.min(TYPO_CAP))
 }
 
 fn rank_file(
     matcher: &mut Matcher,
-    pattern: &Pattern,
+    pq: &PreparedQuery,
     buf: &mut Vec<char>,
     query: &str,
     item: &Item,
@@ -2382,15 +2568,12 @@ fn rank_file(
 ) -> u32 {
     let path = std::path::Path::new(item.id.trim_start_matches("file:"));
     let type_search = files::parse_query(query).is_type_search();
-    let q_lc = query.to_lowercase();
     let entry = IndexEntry::from_item(item, None);
     let nucleo = rank(
         matcher,
-        pattern,
         buf,
         RankInput {
-            query,
-            q_lc: &q_lc,
+            pq,
             item,
             entry: &entry,
             usage: usage_map,
@@ -2616,63 +2799,176 @@ fn live_web(query: &str, settings: &Settings, best_title_bonus: u32) -> Vec<Scor
 }
 
 fn system_commands() -> Vec<Item> {
+    let has_omarchy = which("omarchy");
     let mut items = vec![
-        cmd(
+        cmd_kw(
             "lock",
             "Lock screen",
-            "Sleep the session behind a lock",
+            "Lock the desktop session",
             "system-lock-screen",
-            spawn("omarchy-system-lock"),
+            "lock screen security omarchy",
+            if has_omarchy {
+                spawn_args("omarchy", &["system", "lock"])
+            } else {
+                spawn("omarchy-system-lock")
+            },
         ),
-        cmd(
+        cmd_kw(
             "sleep",
             "Sleep",
             "Suspend the machine",
             "system-suspend",
-            Action::Spawn {
-                program: "systemctl".into(),
-                args: vec!["suspend".into()],
-            },
+            "sleep suspend power",
+            spawn_args("systemctl", &["suspend"]),
         ),
-        cmd(
+        cmd_kw(
             "term",
             "Terminal",
-            "Open a new terminal",
+            "Open the default terminal",
             "utilities-terminal",
-            spawn("omarchy-launch-terminal"),
+            "terminal shell foot ghostty kitty alacritty omarchy",
+            if has_omarchy {
+                spawn_args("omarchy", &["launch", "terminal"])
+            } else if which("omarchy-launch-terminal") {
+                spawn("omarchy-launch-terminal")
+            } else {
+                spawn("xdg-terminal-exec")
+            },
         ),
-        cmd(
+        cmd_kw(
             "files",
             "Files",
             "Open the file manager",
             "system-file-manager",
-            spawn("omarchy-launch-nautilus"),
+            "files folder folio nautilus explorer omarchy",
+            if has_omarchy {
+                spawn_args("omarchy", &["launch", "files"])
+            } else {
+                spawn("omarchy-launch-nautilus")
+            },
         ),
-        cmd(
+        cmd_kw(
             "theme",
             "Theme switcher",
-            "Cycle or pick an Omarchy theme",
+            "Pick an Omarchy desktop theme",
             "preferences-desktop-theme",
-            spawn("omarchy-theme-switcher"),
+            "theme style palette colors dark light omarchy",
+            if has_omarchy {
+                spawn_args("omarchy", &["menu", "theme"])
+            } else {
+                spawn("omarchy-theme-switcher")
+            },
         ),
-        cmd(
+        cmd_kw(
             "wifi",
             "Wi-Fi",
             "Open network settings",
             "network-wireless",
-            Action::Spawn {
-                program: "omarchy-launch-or-focus".into(),
-                args: vec!["nmtui".into()],
-            },
+            "wifi network internet wireless nmtui",
+            spawn_args("omarchy-launch-or-focus", &["nmtui"]),
         ),
-        cmd(
+        cmd_kw(
             "emoji",
             "Emoji",
             "Insert an emoji",
             "face-smile",
+            "emoji menu picker",
             spawn("omarchy-menu-emoji"),
         ),
     ];
+
+    if has_omarchy {
+        items.extend([
+            cmd_kw(
+                "omarchy-browser",
+                "Default Browser",
+                "Open Omarchy default browser",
+                "web-browser",
+                "browser chrome firefox zen omarchy web",
+                spawn_args("omarchy", &["launch", "browser"]),
+            ),
+            cmd_kw(
+                "omarchy-editor",
+                "Default Editor",
+                "Open Omarchy default editor",
+                "accessories-text-editor",
+                "editor plain nvim code text omarchy",
+                spawn_args("omarchy", &["launch", "editor"]),
+            ),
+            cmd_kw(
+                "omarchy-bg-next",
+                "Next Wallpaper",
+                "Cycle to the next Omarchy background",
+                "preferences-desktop-wallpaper",
+                "wallpaper background theme next cycle omarchy",
+                spawn_args("omarchy", &["theme", "bg", "next"]),
+            ),
+            cmd_kw(
+                "omarchy-nightlight",
+                "Toggle Night Light",
+                "Toggle blue-light filter (hyprsunset)",
+                "weather-clear-night",
+                "nightlight night light warm sunset eyes toggle omarchy",
+                spawn_args("omarchy", &["toggle", "nightlight"]),
+            ),
+            cmd_kw(
+                "omarchy-idle",
+                "Toggle Stay Awake",
+                "Toggle idle lock and screen sleep",
+                "preferences-desktop-screensaver",
+                "idle caffeine awake sleep lock toggle omarchy",
+                spawn_args("omarchy", &["toggle", "idle"]),
+            ),
+            cmd_kw(
+                "omarchy-animations",
+                "Toggle Animations",
+                "Toggle Hyprland animations, blur, and shadows",
+                "preferences-desktop-effects",
+                "animations blur shadows performance toggle hyprland omarchy",
+                spawn_args("omarchy", &["toggle", "animations"]),
+            ),
+            cmd_kw(
+                "omarchy-gaps",
+                "Toggle Window Gaps",
+                "Switch between default Hyprland gaps and zero gaps",
+                "view-grid",
+                "gaps borders layout hyprland toggle omarchy",
+                spawn_args("omarchy", &["hyprland", "window", "gaps", "toggle"]),
+            ),
+            cmd_kw(
+                "omarchy-keybindings",
+                "Omarchy Keybindings",
+                "Browse all Hyprland shortcuts",
+                "preferences-desktop-keyboard-shortcuts",
+                "keybindings shortcuts hotkeys hyprland omarchy",
+                spawn_args("omarchy", &["menu", "keybindings"]),
+            ),
+            cmd_kw(
+                "omarchy-reboot",
+                "Reboot",
+                "Restart the computer",
+                "system-reboot",
+                "reboot restart power omarchy",
+                spawn_args("omarchy", &["system", "reboot"]),
+            ),
+            cmd_kw(
+                "omarchy-shutdown",
+                "Shut Down",
+                "Power off the computer",
+                "system-shutdown",
+                "shutdown power off halt omarchy",
+                spawn_args("omarchy", &["system", "shutdown"]),
+            ),
+            cmd_kw(
+                "omarchy-logout",
+                "Log Out",
+                "End the current Hyprland session",
+                "system-log-out",
+                "logout sign out session hyprland omarchy",
+                spawn_args("omarchy", &["system", "logout"]),
+            ),
+        ]);
+    }
 
     items.extend(crate::layout::builtin_items());
     items.extend(crate::capture::items(which));
@@ -2713,11 +3009,22 @@ fn system_commands() -> Vec<Item> {
 }
 
 fn cmd(id: &str, title: &str, subtitle: &str, icon: &str, action: Action) -> Item {
+    cmd_kw(id, title, subtitle, icon, "system command", action)
+}
+
+fn cmd_kw(
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    icon: &str,
+    keywords: &str,
+    action: Action,
+) -> Item {
     Item {
         id: format!("cmd:{id}"),
         title: title.into(),
         subtitle: subtitle.into(),
-        keywords: "system command".into(),
+        keywords: format!("system command {keywords}"),
         kind: Kind::Command,
         icon: Icon::Name(icon.into()),
         action,
@@ -2731,10 +3038,15 @@ fn spawn(program: &str) -> Action {
     }
 }
 
+fn spawn_args(program: &str, args: &[&str]) -> Action {
+    Action::Spawn {
+        program: program.into(),
+        args: args.iter().map(|s| (*s).to_string()).collect(),
+    }
+}
+
 fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 #[cfg(test)]
@@ -3239,21 +3551,14 @@ mod tests {
 
     fn rank_item(query: &str, item: &Item, usage: &crate::usage::Map, now: u64) -> u32 {
         let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let pattern = nucleo_matcher::pattern::Pattern::parse(
-            query,
-            nucleo_matcher::pattern::CaseMatching::Smart,
-            nucleo_matcher::pattern::Normalization::Smart,
-        );
+        let pq = super::PreparedQuery::new(query);
         let entry = super::IndexEntry::from_item(item, None);
-        let q_lc = query.trim().to_lowercase();
         let mut buf = Vec::new();
         super::rank(
             &mut matcher,
-            &pattern,
             &mut buf,
             super::RankInput {
-                query,
-                q_lc: &q_lc,
+                pq: &pq,
                 item,
                 entry: &entry,
                 usage,
@@ -3485,9 +3790,9 @@ mod tests {
             catalog.set_alias("app:slack", "slx");
             let entry = catalog.index.borrow().get("app:slack").cloned().unwrap();
             assert!(
-                entry.keywords_lc.split_whitespace().any(|w| w == "slx"),
-                "alias must land in keywords_lc, got {:?}",
-                entry.keywords_lc
+                entry.kw_words.iter().any(|w| w == "slx"),
+                "alias must land in kw_words, got {:?}",
+                entry.kw_words
             );
             let rows = catalog.search_root("slx");
             assert_eq!(rows[0].item.id, "app:slack");
@@ -3783,32 +4088,14 @@ mod tests {
         let old_item = crate::files::file_item(old.clone(), Some("video"));
         let new_item = crate::files::file_item(new.clone(), Some("video"));
         let mut matcher = nucleo_matcher::Matcher::new(nucleo_matcher::Config::DEFAULT);
-        let pattern = nucleo_matcher::pattern::Pattern::parse(
-            "video",
-            nucleo_matcher::pattern::CaseMatching::Smart,
-            nucleo_matcher::pattern::Normalization::Smart,
-        );
+        let pq = super::PreparedQuery::new("video");
         let usage = crate::usage::Map::new();
         let now = crate::usage::now_secs();
         let mut buf = Vec::new();
-        let old_score = super::rank_file(
-            &mut matcher,
-            &pattern,
-            &mut buf,
-            "video",
-            &old_item,
-            &usage,
-            now,
-        );
-        let new_score = super::rank_file(
-            &mut matcher,
-            &pattern,
-            &mut buf,
-            "video",
-            &new_item,
-            &usage,
-            now,
-        );
+        let old_score =
+            super::rank_file(&mut matcher, &pq, &mut buf, "video", &old_item, &usage, now);
+        let new_score =
+            super::rank_file(&mut matcher, &pq, &mut buf, "video", &new_item, &usage, now);
         let _ = fs::remove_dir_all(&dir);
         assert!(
             new_score > old_score,
@@ -3935,5 +4222,44 @@ mod tests {
             "browser fallback last"
         );
         assert!(ordered.iter().all(|item| item.kind == Kind::Web));
+    }
+
+    #[test]
+    fn camelcase_initials_compact_and_multi_token_ranking() {
+        let wez = test_item("app:wezterm", "WezTerm", "terminal");
+        let gh = test_item("app:github", "GitHub Desktop", "git");
+        let wifi = test_item("cmd:wifi", "Wi-Fi", "network");
+        let vsc = test_item("app:vsc", "Visual Studio Code", "editor code");
+        let chrome = test_item("app:chrome", "Google Chrome", "web browser");
+        let catalog = test_catalog(vec![wez, gh, wifi, vsc, chrome]);
+
+        assert_eq!(catalog.search_root("wt")[0].item.id, "app:wezterm");
+        assert_eq!(catalog.search_root("gh")[0].item.id, "app:github");
+        assert_eq!(catalog.search_root("wifi")[0].item.id, "cmd:wifi");
+        assert_eq!(catalog.search_root("vis code")[0].item.id, "app:vsc");
+        assert_eq!(catalog.search_root("code visual")[0].item.id, "app:vsc");
+        assert_eq!(
+            catalog.search_root("chrome browser")[0].item.id,
+            "app:chrome"
+        );
+    }
+
+    #[test]
+    fn ambiguous_type_words_do_not_bury_exact_apps() {
+        let plain = test_item("app:plain", "Plain", "text editor");
+        let vsc = test_item("app:code", "Visual Studio Code", "code editor");
+        let catalog = test_catalog(vec![plain, vsc]);
+
+        let plain_rows = catalog.search_root("plain");
+        assert_eq!(
+            plain_rows[0].item.id, "app:plain",
+            "typing 'plain' must rank Plain editor above file search"
+        );
+
+        let code_rows = catalog.search_root("code");
+        assert_eq!(
+            code_rows[0].item.id, "app:code",
+            "typing 'code' must rank Visual Studio Code above generic code file search"
+        );
     }
 }

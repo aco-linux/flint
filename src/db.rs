@@ -193,6 +193,10 @@ fn open_at_locked(
     *state = None;
     let mut conn = Connection::open(path)?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(5_000));
+    let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = conn.pragma_update(None, "cache_size", -2000);
     let _ = conn.pragma_update(None, "foreign_keys", "ON");
     {
         let tx = conn.transaction()?;

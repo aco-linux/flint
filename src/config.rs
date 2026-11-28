@@ -56,6 +56,10 @@ pub struct General {
     /// when Flint opens. Off disables that and the 10s clipboard chips.
     #[serde(default = "default_true")]
     pub context_aware: bool,
+    /// Follow the active Omarchy theme (`colors.toml`) and Hyprland corner rounding live.
+    /// Off restores Flint's classic dark-orange palette.
+    #[serde(default = "default_true")]
+    pub follow_omarchy_theme: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +173,7 @@ impl Default for General {
             allow_mcp: false,
             allow_extensions: false,
             context_aware: true,
+            follow_omarchy_theme: true,
         }
     }
 }
@@ -416,6 +421,15 @@ impl Settings {
                     "Context-aware search ON — focused window class ranks matching items"
                 } else {
                     "Context-aware search off — no window class or 10s clipboard chips"
+                }
+                .into()
+            }
+            "set:omarchy-theme" => {
+                self.general.follow_omarchy_theme = !self.general.follow_omarchy_theme;
+                if self.general.follow_omarchy_theme {
+                    "Following live Omarchy theme & Hyprland corners"
+                } else {
+                    "Using classic Flint dark-orange theme"
                 }
                 .into()
             }

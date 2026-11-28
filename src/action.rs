@@ -23,10 +23,7 @@ pub fn run(action: &Action) {
     match action {
         Action::LaunchDesktop { path } => launch_desktop(path),
         Action::FocusWindow { address } => {
-            let _ = detach(
-                "hyprctl",
-                &["dispatch", "focuswindow", &format!("address:{address}")],
-            );
+            let _ = crate::hypr::dispatch(&format!("focuswindow address:{address}"));
         }
         Action::Copy(text) => copy_text(text),
         Action::Paste(text) => paste_text(text),
@@ -299,9 +296,7 @@ fn detach(program: &str, args: &[&str]) -> std::io::Result<std::process::Child> 
 }
 
 fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 pub(crate) fn is_safe_uri(uri: &str) -> bool {

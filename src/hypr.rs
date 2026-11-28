@@ -4,8 +4,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
+
+static LAST_FOCUSED: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 use serde::Deserialize;
 
@@ -81,27 +84,40 @@ pub fn watch(on_change: impl Fn(Option<String>, Vec<Item>) + Send + 'static) {
 
 fn listen(on_change: impl Fn(Option<String>, Vec<Item>)) {
     on_change(None, load_windows());
-    let Some(path) = socket2_path() else {
-        return;
-    };
-    let Ok(stream) = UnixStream::connect(&path) else {
-        return;
-    };
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let mut last = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    while reader.read_line(&mut line).ok().is_some_and(|n| n > 0) {
-        if is_window_event(line.trim()) {
-            let wait = Duration::from_millis(40).saturating_sub(last.elapsed());
-            if !wait.is_zero() {
-                thread::sleep(wait);
+    loop {
+        let Some(path) = socket2_path() else {
+            return;
+        };
+        let Ok(stream) = UnixStream::connect(&path) else {
+            return;
+        };
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let mut last = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        while reader.read_line(&mut line).ok().is_some_and(|n| n > 0) {
+            let trimmed = line.trim();
+            if is_config_reloaded_event(trimmed) {
+                reinstall_float_rule();
+                on_change(Some(trimmed.to_string()), load_windows());
+                last = Instant::now();
+            } else if is_window_event(trimmed) {
+                let wait = Duration::from_millis(40).saturating_sub(last.elapsed());
+                if !wait.is_zero() {
+                    thread::sleep(wait);
+                }
+                on_change(Some(trimmed.to_string()), load_windows());
+                last = Instant::now();
             }
-            on_change(Some(line.trim().to_string()), load_windows());
-            last = Instant::now();
+            line.clear();
         }
-        line.clear();
+        // Hyprland reloads or restarts can close `.socket2.sock`; retry briefly.
+        thread::sleep(Duration::from_millis(500));
+        if socket2_path().is_none() {
+            return;
+        }
+        on_change(Some("configreloaded>>".into()), load_windows());
     }
 }
 
@@ -136,21 +152,23 @@ pub fn write_binds_if_absent(hypr_dir: &Path) -> bool {
 
 pub fn install_float_rule() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let class = crate::APP_ID;
-        let width = crate::WINDOW_WIDTH;
-        let height = crate::WINDOW_HEIGHT;
-        // Match both class and initial_class: GTK can set app_id after the
-        // first commit, and static float rules only apply at map time.
-        for (name, prop) in [
-            ("flint-float", "class"),
-            ("flint-float-initial", "initial_class"),
-        ] {
-            lua_eval(&format!(
-                r#"hl.window_rule({{ name = "{name}", match = {{ {prop} = "{class}" }}, float = true, center = true, size = {{{width}, {height}}}, no_anim = true }})"#
-            ));
-        }
-    });
+    ONCE.call_once(reinstall_float_rule);
+}
+
+pub fn reinstall_float_rule() {
+    let class = crate::APP_ID;
+    let width = crate::WINDOW_WIDTH;
+    let height = crate::WINDOW_HEIGHT;
+    // Match both class and initial_class: GTK can set app_id after the
+    // first commit, and static float rules only apply at map time.
+    for (name, prop) in [
+        ("flint-float", "class"),
+        ("flint-float-initial", "initial_class"),
+    ] {
+        lua_eval(&format!(
+            r#"hl.window_rule({{ name = "{name}", match = {{ {prop} = "{class}" }}, float = true, center = true, size = {{{width}, {height}}}, no_anim = true }})"#,
+        ));
+    }
 }
 
 fn lua_eval(code: &str) {
@@ -161,16 +179,26 @@ fn lua_eval(code: &str) {
 }
 
 fn command_ok(command: &str) -> bool {
-    command_socket_json(command).is_some_and(|bytes| {
-        String::from_utf8_lossy(&bytes)
-            .trim()
-            .eq_ignore_ascii_case("ok")
-    })
+    command_socket_json(command).is_some_and(|bytes| reply_ok(&bytes))
+}
+
+fn reply_ok(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes)
+        .trim()
+        .eq_ignore_ascii_case("ok")
 }
 
 pub fn load_windows() -> Vec<Item> {
     let mut clients = clients();
     clients.sort_by_key(|c| c.focus_history_id);
+
+    let focused = clients
+        .iter()
+        .find(|c| c.mapped && !c.hidden && !c.address.is_empty() && !is_launcher_class(&c.class))
+        .map(|c| (c.class.clone(), c.title.clone()));
+    if let Ok(mut slot) = LAST_FOCUSED.lock() {
+        *slot = focused;
+    }
 
     clients
         .into_iter()
@@ -281,29 +309,96 @@ pub(crate) fn target_client<'a>(
 }
 
 /// Class and title of the window that had focus before Flint (skip the launcher).
+/// Prefers the event-socket cache so opening Flint needs zero blocking IPC.
+pub fn focused_window_cached() -> Option<(String, String)> {
+    if let Ok(slot) = LAST_FOCUSED.lock()
+        && let Some(hit) = slot.clone()
+    {
+        return Some(hit);
+    }
+    focused_window()
+}
+
+/// Class and title of the window that had focus before Flint (skip the launcher).
 pub fn focused_window() -> Option<(String, String)> {
     let clients = clients();
     target_client(&clients, None).map(|c| (c.class.clone(), c.title.clone()))
 }
 
-pub fn resize_launcher(width: i32, height: i32) {
-    let width = width.max(320);
-    let height = height.max(240);
-    let clients = clients();
-    if let Some(client) = clients
-        .iter()
-        .find(|c| c.mapped && !c.hidden && is_launcher_class(&c.class) && !c.address.is_empty())
-    {
-        let _ = dispatch(&format!(
-            "resizewindowpixel exact {width} {height},address:{}",
-            client.address
-        ));
-        return;
+/// Query Hyprland `decoration:rounding` over the command socket (50ms timeout).
+pub fn decoration_rounding() -> Option<i32> {
+    let socket = command_socket_path()?;
+    let raw = socket_request(
+        &socket,
+        "j/getoption decoration:rounding",
+        Some(Duration::from_millis(50)),
+    )?;
+    parse_option_int(&raw)
+}
+
+fn parse_option_int(raw: &[u8]) -> Option<i32> {
+    let val: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    val.get("int")?.as_i64().and_then(|v| i32::try_from(v).ok())
+}
+
+pub fn resize_launcher(width: i32, height: i32) -> bool {
+    let Some(socket) = command_socket_path() else {
+        return false;
+    };
+    resize_launcher_at(&socket, width.max(320), height.max(240))
+}
+
+fn resize_launcher_at(socket: &Path, width: i32, height: i32) -> bool {
+    let timeout = Some(Duration::from_millis(50));
+    let pid = std::process::id();
+    let command = lua_resize_command(pid, width, height);
+    let Some(reply) = socket_request(socket, &command, timeout) else {
+        return false;
+    };
+    if reply_ok(&reply) {
+        return true;
     }
-    let _ = dispatch(&format!(
-        "resizewindowpixel exact {width} {height},class:{}",
-        crate::APP_ID
-    ));
+    if !matches!(
+        String::from_utf8_lossy(&reply).trim(),
+        "unknown request" | "eval is only supported with the lua config manager"
+    ) {
+        return false;
+    }
+
+    let Some(raw) = socket_request(socket, "j/clients", timeout) else {
+        return false;
+    };
+    let clients = parse_clients(&raw);
+    let Some(client) = clients.iter().find(|client| {
+        u32::try_from(client.pid) == Ok(pid)
+            && client.mapped
+            && !client.hidden
+            && is_launcher_class(&client.class)
+            && client.address.strip_prefix("0x").is_some_and(|hex| {
+                !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    }) else {
+        return false;
+    };
+    let command = format!(
+        "dispatch resizewindowpixel exact {width} {height},address:{}",
+        client.address
+    );
+    socket_request(socket, &command, timeout).is_some_and(|bytes| reply_ok(&bytes))
+}
+
+fn lua_resize_command(pid: u32, width: i32, height: i32) -> String {
+    // Resolve and resize our own surface in one compositor request.
+    format!(
+        r#"eval for _, window in ipairs(hl.get_windows()) do
+            if window.pid == {pid} and window.class == "{class}" and window.mapped and not window.hidden then
+                assert(hl.dispatch(hl.dsp.window.resize({{window = window, x = {width}, y = {height}}})).ok, "Flint resize rejected")
+                return
+            end
+        end
+        error("Flint window unavailable")"#,
+        class = crate::APP_ID,
+    )
 }
 
 pub(crate) fn dispatch(spec: &str) -> bool {
@@ -423,7 +518,15 @@ fn json_cmd(socket: &str, hyprctl_args: &[&str]) -> Vec<u8> {
 
 fn command_socket_json(command: &str) -> Option<Vec<u8>> {
     let path = command_socket_path()?;
+    socket_request(&path, command, None)
+}
+
+fn socket_request(path: &Path, command: &str, timeout: Option<Duration>) -> Option<Vec<u8>> {
     let mut stream = UnixStream::connect(path).ok()?;
+    if let Some(timeout) = timeout {
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        stream.set_write_timeout(Some(timeout)).ok()?;
+    }
     stream.write_all(command.as_bytes()).ok()?;
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).ok()?;
@@ -455,6 +558,16 @@ pub fn is_window_event(line: &str) -> bool {
 
 pub fn event_name(line: &str) -> &str {
     line.split(">>").next().unwrap_or("").trim()
+}
+
+pub fn is_config_reloaded_event(line: &str) -> bool {
+    event_name(line) == "configreloaded"
+}
+
+pub fn is_launcher_open_event(line: &str) -> bool {
+    line.strip_prefix("openwindow>>")
+        .and_then(|fields| fields.split(',').nth(2))
+        .is_some_and(is_launcher_class)
 }
 
 /// closewindow always; activewindow only when the focused class is Flint.
@@ -514,10 +627,13 @@ fn guess_icon(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_monitor_keyword, is_launcher_class, is_window_event, neighbor_monitor,
-        parse_clients, parse_mode, parse_monitors, resolution_items_from, should_restore_media,
-        target_client,
+        format_monitor_keyword, is_launcher_class, is_launcher_open_event, is_window_event,
+        lua_resize_command, neighbor_monitor, parse_clients, parse_mode, parse_monitors,
+        resize_launcher_at, resolution_items_from, should_restore_media, target_client,
     };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
 
     #[test]
     fn hyprland_snippet_floats_a_resizable_launcher() {
@@ -598,6 +714,79 @@ mod tests {
         assert!(!is_window_event("workspace>>2"));
         assert!(!is_window_event("ready>>"));
         assert!(!is_window_event(""));
+    }
+
+    #[test]
+    fn only_flint_map_events_trigger_a_resize_retry() {
+        assert!(is_launcher_open_event(
+            "openwindow>>1234,1,dev.flint.launcher,Flint, title"
+        ));
+        assert!(!is_launcher_open_event("openwindow>>1234,1,kitty,Flint"));
+        assert!(!is_launcher_open_event("openwindow>>1234,1"));
+        assert!(!is_launcher_open_event(
+            "activewindow>>dev.flint.launcher,Flint"
+        ));
+    }
+
+    #[test]
+    fn resize_targets_our_mapped_window_and_requires_an_acknowledgment() {
+        crate::db::with_temp(|dir| {
+            let socket = dir.join("hypr.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let pid = std::process::id();
+            let clients = serde_json::json!([
+                {"class": "dev.flint.launcher", "pid": 0, "address": "0x1"},
+                {"class": "dev.flint.launcher", "pid": pid, "address": "0x2", "hidden": true},
+                {"class": "dev.flint.launcher", "pid": pid, "address": "0x3", "mapped": false},
+                {"class": "dev.flint.launcher", "pid": pid, "address": "0x4;invalid"},
+                {"class": "dev.flint.launcher", "pid": pid, "address": "0x5"},
+            ])
+            .to_string();
+            let lua_resize = lua_resize_command(pid, 980, 640);
+            let server = thread::spawn(move || {
+                for reply in [b"window not found".as_slice(), b"ok\n"] {
+                    for (request, response) in [
+                        (lua_resize.as_str(), b"unknown request".as_slice()),
+                        ("j/clients", clients.as_bytes()),
+                        (
+                            "dispatch resizewindowpixel exact 980 640,address:0x5",
+                            reply,
+                        ),
+                    ] {
+                        let (mut stream, _) = listener.accept().unwrap();
+                        let mut input = vec![0; request.len()];
+                        stream.read_exact(&mut input).unwrap();
+                        assert_eq!(input, request.as_bytes());
+                        stream.write_all(response).unwrap();
+                    }
+                }
+            });
+            assert!(!resize_launcher_at(&socket, 980, 640));
+            assert!(resize_launcher_at(&socket, 980, 640));
+            server.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn lua_resize_uses_one_request_and_checks_dispatch_result() {
+        crate::db::with_temp(|dir| {
+            let socket = dir.join("hypr.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let command_len = lua_resize_command(std::process::id(), 980, 640).len();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut input = vec![0; command_len];
+                stream.read_exact(&mut input).unwrap();
+                stream.write_all(b"ok").unwrap();
+                String::from_utf8(input).unwrap()
+            });
+            assert!(resize_launcher_at(&socket, 980, 640));
+            let command = server.join().unwrap();
+            assert!(command.starts_with("eval "));
+            assert!(command.contains(&format!("window.pid == {}", std::process::id())));
+            assert!(command.contains("window = window, x = 980, y = 640"));
+            assert!(command.contains(")).ok"));
+        });
     }
 
     #[test]

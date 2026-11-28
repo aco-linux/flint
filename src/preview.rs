@@ -106,26 +106,28 @@ pub fn is_playable(kind: MediaKind) -> bool {
 }
 
 /// GtkMediaFile / GtkVideo load GStreamer at runtime. Flint never links it.
+/// Cached once per process so hovering media rows never calls `dlopen`/`dlclose`.
 pub fn gstreamer_available() -> bool {
-    for name in [c"libgstreamer-1.0.so.0", c"libgstreamer-1.0.so"] {
-        // SAFETY: `name` is a NUL-terminated CStr. A non-null handle is closed.
-        let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-        if !handle.is_null() {
-            unsafe {
-                libc::dlclose(handle);
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        for name in [c"libgstreamer-1.0.so.0", c"libgstreamer-1.0.so"] {
+            // SAFETY: `name` is a NUL-terminated CStr. A non-null handle is closed.
+            let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+            if !handle.is_null() {
+                unsafe {
+                    libc::dlclose(handle);
+                }
+                return true;
             }
-            return true;
         }
-    }
-    ["gst-inspect-1.0", "gst-launch-1.0"]
-        .iter()
-        .any(|bin| which_bin(bin))
+        ["gst-inspect-1.0", "gst-launch-1.0"]
+            .iter()
+            .any(|bin| which_bin(bin))
+    })
 }
 
 fn which_bin(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 pub fn in_pane_hint(path: &std::path::Path, kind: MediaKind) -> String {

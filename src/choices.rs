@@ -75,16 +75,49 @@ pub fn clear_context(map: &mut ContextMap) {
 }
 
 pub fn best<'a>(map: &'a Map, query: &str) -> Option<(&'a str, Record)> {
+    best_at(map, query, usage::now_secs())
+}
+
+pub fn best_at<'a>(map: &'a Map, query: &str, now: u64) -> Option<(&'a str, Record)> {
     let q = normalize(query);
     let row = map.get(&q)?;
     row.iter()
         .max_by(|a, b| {
-            a.1.last
-                .cmp(&b.1.last)
+            frecency_rank(a.1, now)
+                .cmp(&frecency_rank(b.1, now))
+                .then_with(|| a.1.last.cmp(&b.1.last))
                 .then_with(|| a.1.count.cmp(&b.1.count))
                 .then_with(|| a.0.cmp(b.0))
         })
         .map(|(id, rec)| (id.as_str(), *rec))
+}
+
+/// Rank competing learned choices by combined recency + frequency so one
+/// accidental launch does not immediately erase a long-standing habit, while
+/// repeated recent picks smoothly take over.
+fn frecency_rank(rec: &Record, now: u64) -> u64 {
+    let recency = u64::from(usage::recency_bonus(rec.last, now));
+    // Full launches (`count > 0`) outweigh prefix-only hints (`count == 0`).
+    let full = if rec.count > 0 { 10_000 } else { 0 };
+    let freq = u64::from(rec.count.min(40)) * 250;
+    full + recency * 2 + freq
+}
+
+/// Ephemeral/session-scoped IDs (window addresses, web/calc/ask/context rows)
+/// should never pollute the persistent query→item choice map.
+pub fn is_learnable(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with("win:")
+        && !id.starts_with("search:")
+        && !id.starts_with("ask:")
+        && !id.starts_with("calc:")
+        && !id.starts_with("unit:")
+        && !id.starts_with("color:")
+        && !id.starts_with("live:")
+        && !id.starts_with("ctx:")
+        && !id.starts_with("files:searching:")
+        && !id.starts_with("run:")
+        && id != "cmd:apply-alias"
 }
 
 pub fn best_class<'a>(map: &'a ContextMap, class: &str, query: &str) -> Option<(&'a str, Record)> {
@@ -199,5 +232,42 @@ mod tests {
         };
         assert_eq!(bonus(&prefix, now), PREFIX_CHOICE_BONUS);
         assert!(bonus(&full, now) > PREFIX_CHOICE_BONUS);
+    }
+
+    #[test]
+    fn frecency_protects_habit_from_single_accidental_click() {
+        let mut map = super::Map::new();
+        let now = 1_800_000_000;
+        let row = map.entry("c".into()).or_default();
+        row.insert(
+            "app:code".into(),
+            Record {
+                count: 25,
+                last: now - 1_200,
+            },
+        );
+        row.insert(
+            "app:chrome".into(),
+            Record {
+                count: 1,
+                last: now - 10,
+            },
+        );
+        assert_eq!(
+            super::best_at(&map, "c", now).map(|(id, _)| id),
+            Some("app:code"),
+            "established same-hour habit must outrank one accidental launch"
+        );
+    }
+
+    #[test]
+    fn ephemeral_ids_are_not_learnable() {
+        assert!(super::is_learnable("app:code.desktop"));
+        assert!(super::is_learnable("cmd:lock"));
+        assert!(!super::is_learnable("win:0x55a1234"));
+        assert!(!super::is_learnable("search:rust"));
+        assert!(!super::is_learnable("calc:1+1"));
+        assert!(!super::is_learnable("live:weather"));
+        assert!(!super::is_learnable("ctx:paste"));
     }
 }

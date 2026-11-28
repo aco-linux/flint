@@ -20,14 +20,15 @@ pub struct Context {
 }
 
 impl Context {
-    /// Snapshot the window behind Flint (skip the launcher) plus primary selection.
+    /// Instant show-time snapshot using the event-socket focused window cache
+    /// (zero blocking Hyprland IPC, zero `wl-paste` subprocess spawn).
+    /// Primary selection is filled asynchronously by GTK after the window presents.
     pub fn capture() -> Self {
-        let (class, title) = hypr::focused_window().unwrap_or_default();
+        let (class, title) = hypr::focused_window_cached().unwrap_or_default();
         Self {
             class,
             title,
-            primary: crate::clipboard::primary_text()
-                .filter(|t| !crate::clipboard::looks_secret(t)),
+            primary: None,
             captured_at: usage::now_secs(),
         }
     }

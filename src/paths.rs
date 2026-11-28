@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
 
 const APP: &str = "flint";
 const LEGACY: &str = "rayblast";
@@ -127,12 +131,88 @@ fn migrate_file(name: &str, config: bool) {
     }
 }
 
+struct PathCache {
+    path_env: OsString,
+    dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    bins: HashSet<String>,
+    checked_at: Instant,
+}
+
+static PATH_CACHE: Mutex<Option<PathCache>> = Mutex::new(None);
+const PATH_TTL: Duration = Duration::from_secs(5);
+
+/// Fast cached `PATH` executable lookup. O(1) on every keystroke; refreshes
+/// automatically when `PATH` or any directory's mtime changes.
+pub fn which(bin: &str) -> bool {
+    if bin.is_empty() {
+        return false;
+    }
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    if cfg!(test) {
+        return std::env::split_paths(&path_env).any(|dir| dir.join(bin).is_file());
+    }
+    let mut guard = PATH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(cache) = guard.as_mut()
+        && cache.path_env == path_env
+    {
+        if now.duration_since(cache.checked_at) < PATH_TTL {
+            return cache.bins.contains(bin);
+        }
+        let unchanged = cache
+            .dir_mtimes
+            .iter()
+            .all(|(dir, prev)| dir_mtime(dir) == *prev);
+        if unchanged {
+            cache.checked_at = now;
+            return cache.bins.contains(bin);
+        }
+    }
+    let mut dir_mtimes = Vec::new();
+    let mut bins = HashSet::new();
+    for dir in std::env::split_paths(&path_env) {
+        dir_mtimes.push((dir.clone(), dir_mtime(&dir)));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                bins.insert(name);
+            }
+        }
+    }
+    let found = bins.contains(bin);
+    *guard = Some(PathCache {
+        path_env,
+        dir_mtimes,
+        bins,
+        checked_at: now,
+    });
+    found
+}
+
+fn dir_mtime(dir: &Path) -> Option<SystemTime> {
+    fs::metadata(dir).ok()?.modified().ok()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::APP;
+    use super::{APP, which};
 
     #[test]
     fn app_dir_is_flint() {
         assert_eq!(APP, "flint");
+    }
+
+    #[test]
+    fn which_finds_sh_and_rejects_missing() {
+        assert!(which("sh"));
+        assert!(!which("flint-nonexistent-binary-xyz-999"));
+        assert!(!which(""));
     }
 }

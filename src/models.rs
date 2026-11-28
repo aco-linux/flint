@@ -1,3 +1,4 @@
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -99,7 +100,15 @@ fn probe() -> Vec<LocalModel> {
     out
 }
 
+fn local_port_open(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(40)).is_ok()
+}
+
 fn ollama_models() -> Vec<LocalModel> {
+    if !local_port_open(11434) {
+        return Vec::new();
+    }
     let Some(raw) = get_json("http://127.0.0.1:11434/api/tags") else {
         return Vec::new();
     };
@@ -121,6 +130,15 @@ fn ollama_models() -> Vec<LocalModel> {
 }
 
 fn openai_compat(source: &str, title: &str, endpoint: &str) -> Vec<LocalModel> {
+    let port = endpoint
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok());
+    if let Some(port) = port
+        && !local_port_open(port)
+    {
+        return Vec::new();
+    }
     let url = format!("{}/v1/models", endpoint.trim_end_matches('/'));
     let Some(raw) = get_json(&url) else {
         return Vec::new();
@@ -165,9 +183,7 @@ fn get_json(url: &str) -> Option<Value> {
 }
 
 fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 #[cfg(test)]

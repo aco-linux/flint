@@ -182,16 +182,67 @@ pub fn type_alias(word: &str) -> Option<(&'static str, &'static [&'static str])>
     None
 }
 
-/// Same as `type_alias`, but a close misspelling of any type word still counts.
+/// Same as `type_alias`, but a close misspelling of a longer unambiguous type word still counts.
+/// Short words (`len < 5`, like `code`, `docs`, `log`) require an exact match so everyday queries
+/// like `core`, `dock`, `node`, `mode`, or `login` never falsely trigger full-disk file search.
 pub fn type_alias_lenient(word: &str) -> Option<(&'static str, &'static [&'static str])> {
     if let Some(hit) = type_alias(word) {
         return Some(hit);
     }
     let key = normalize_type_word(word);
-    let candidates = type_words();
-    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    let (guess, _) = crate::intent::closest(&key, refs)?;
+    if key.len() < 5 {
+        return None;
+    }
+    let candidates = fuzzy_type_words();
+    let (guess, _) = crate::intent::closest(&key, candidates.iter().copied())?;
     type_alias(&guess)
+}
+
+fn fuzzy_type_words() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| {
+        let mut out = Vec::new();
+        for (label, aliases, _) in TYPE_ALIASES {
+            if label.len() >= 5 && !out.contains(label) {
+                out.push(*label);
+            }
+            for alias in *aliases {
+                if alias.len() >= 5 && !out.contains(alias) {
+                    out.push(*alias);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Whether `type_label` is an unambiguous file-type word (like `markdown`, `pdf`, `video`,
+/// `image`) rather than a word that commonly names an app (like `code`, `plain`, `music`).
+pub fn is_unambiguous_type_word(query: &str, parsed: &FileQuery) -> bool {
+    if parsed.explicit || parsed.path_like {
+        return true;
+    }
+    let trimmed = query.trim();
+    if trimmed.starts_with("*.") || trimmed.starts_with('.') {
+        return true;
+    }
+    matches!(
+        parsed.type_label.as_deref(),
+        Some(
+            "markdown"
+                | "pdf"
+                | "document"
+                | "spreadsheet"
+                | "presentation"
+                | "image"
+                | "video"
+                | "archive"
+                | "csv"
+                | "json"
+                | "yaml"
+                | "toml"
+        )
+    )
 }
 
 pub fn type_words() -> Vec<String> {
@@ -827,12 +878,24 @@ fn run_fd(
     include_hidden: bool,
     recent_only: bool,
 ) -> Vec<PathBuf> {
+    let tokens: Vec<String> = query
+        .term
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let multi = tokens.len() > 1;
+    let fetch_limit = if multi {
+        limit.saturating_mul(5).max(120)
+    } else {
+        limit
+    };
     let mut cmd = Command::new("fd");
     cmd.args([
         "--color=never",
         "--follow",
         "--max-results",
-        &limit.to_string(),
+        &fetch_limit.to_string(),
     ]);
     if include_hidden {
         cmd.arg("--hidden");
@@ -846,12 +909,26 @@ fn run_fd(
     for ext in &query.extensions {
         cmd.args(["--extension", ext]);
     }
-    if !query.term.is_empty() {
+    if multi {
+        // Match the most selective (longest) token via fast fixed-strings, then
+        // filter all tokens across the full relative path in any order.
+        if let Some(primary) = tokens.iter().max_by_key(|t| t.len()) {
+            cmd.args(["--fixed-strings", primary]);
+        }
+    } else if !query.term.is_empty() {
         cmd.args(["--fixed-strings", &query.term]);
     }
     cmd.arg(".");
     cmd.current_dir(root);
-    read_paths(cmd, root)
+    let mut paths = read_paths(cmd, root);
+    if multi {
+        paths.retain(|path| {
+            let hay = path.to_string_lossy().to_ascii_lowercase();
+            tokens.iter().all(|tok| hay.contains(tok.as_str()))
+        });
+        paths.truncate(limit);
+    }
+    paths
 }
 
 fn locate_search(query: &FileQuery, limit: usize) -> Vec<PathBuf> {
@@ -1100,9 +1177,7 @@ fn regex_escape(input: &str) -> String {
 }
 
 fn command_exists(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 #[cfg(test)]
@@ -1309,5 +1384,19 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "a child spawned after cancel() must be killed on attach"
         );
+    }
+
+    #[test]
+    fn short_similar_words_do_not_falsely_trigger_type_search() {
+        for word in ["core", "dock", "node", "mode", "login", "wordy"] {
+            assert!(
+                type_alias_lenient(word).is_none(),
+                "{word:?} must not falsely trigger a file-type search"
+            );
+            assert!(
+                !parse_query(word).is_type_search(),
+                "parse_query({word:?}) must not be a type search"
+            );
+        }
     }
 }
