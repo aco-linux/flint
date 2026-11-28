@@ -12,8 +12,8 @@ use gtk4::glib::Propagation;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box, CssProvider, DrawingArea, Entry,
-    EventControllerKey, GestureClick, HeaderBar, Image, Label, Orientation, Overflow, Overlay,
-    PolicyType, STYLE_PROVIDER_PRIORITY_APPLICATION, ScrolledWindow, TextView, Video, WrapMode,
+    EventControllerKey, GestureClick, Image, Label, Orientation, Overflow, Overlay, PolicyType,
+    STYLE_PROVIDER_PRIORITY_APPLICATION, ScrolledWindow, TextView, Video, WrapMode,
 };
 
 use crate::action;
@@ -77,8 +77,9 @@ pub struct Shell {
     results_host: Box,
     results_scroll: ScrolledWindow,
     preview: Box,
+    preview_inner: Box,
     preview_image: Image,
-    preview_video: Video,
+    preview_video: Rc<RefCell<Option<Video>>>,
     preview_text: Label,
     empty: Box,
     status: Label,
@@ -97,13 +98,21 @@ pub struct Shell {
     prefs: Rc<RefCell<Option<prefs::Host>>>,
 }
 
+const MAX_THUMBS: usize = 64;
+const IDLE_THUMBS: usize = 24;
+const MAX_CAPTIONS: usize = 256;
+const MAX_THUMB_MISS: usize = 256;
+
 struct State {
     catalog: Catalog,
     results: Vec<Scored>,
     selected: usize,
     rows: Vec<Box>,
+    row_thumbs: Vec<Option<(PathBuf, Image)>>,
     mode: Mode,
     visible: bool,
+    setting_query: bool,
+    resize: WindowResize,
     status: String,
     editing: Option<Editing>,
     actions_open: bool,
@@ -123,10 +132,24 @@ struct State {
     ask_preview: Option<(String, String)>,
     ask_label: Option<Label>,
     thumbs: HashMap<PathBuf, CachedThumb>,
+    thumb_tick: u64,
     captions: HashMap<PathBuf, String>,
     thumb_miss: HashSet<PathBuf>,
     pane: Pane,
     media_restore: Option<MediaRestore>,
+}
+
+#[derive(Default)]
+struct WindowResize {
+    applied_height: Option<i32>,
+}
+
+impl WindowResize {
+    fn apply(&mut self, height: i32, resize: impl FnOnce(i32) -> bool) {
+        if self.applied_height != Some(height) {
+            self.applied_height = resize(height).then_some(height);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +166,7 @@ struct MediaRestore {
 
 struct CachedThumb {
     mtime: u64,
+    last_used: u64,
     texture: Texture,
 }
 
@@ -222,24 +246,15 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
         .title("Flint")
         .default_width(crate::WINDOW_WIDTH)
         .default_height(crate::WINDOW_HEIGHT)
-        .decorated(true)
+        .decorated(false)
         .resizable(true)
         .icon_name("flint")
         .css_classes(["flint-root"])
         .build();
     window.set_hide_on_close(true);
 
-    // A client-side header bar gives every Wayland compositor a real drag target
-    // and standard window controls, even when server-side decorations are disabled.
-    let titlebar = HeaderBar::new();
-    titlebar.add_css_class("flint-titlebar");
-    titlebar.set_show_title_buttons(true);
-    let title = Label::new(Some("Flint"));
-    title.add_css_class("flint-title");
-    titlebar.set_title_widget(Some(&title));
-    window.set_titlebar(Some(&titlebar));
-
-    load_css();
+    let follow_omarchy = catalog.settings.borrow().general.follow_omarchy_theme;
+    load_css(follow_omarchy);
 
     let overlay = Overlay::new();
     overlay.set_hexpand(true);
@@ -257,10 +272,6 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
     panel.set_valign(Align::Fill);
     panel.set_hexpand(true);
     panel.set_vexpand(true);
-    panel.set_margin_top(18);
-    panel.set_margin_bottom(18);
-    panel.set_margin_start(18);
-    panel.set_margin_end(18);
     panel.set_overflow(Overflow::Hidden);
 
     let search_row = Box::new(Orientation::Horizontal, 0);
@@ -268,7 +279,7 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
     search_row.set_valign(Align::Center);
 
     let logo = Image::from_file(crate::paths::logo_app());
-    logo.set_pixel_size(32);
+    logo.set_pixel_size(24);
     logo.set_valign(Align::Center);
     logo.add_css_class("search-logo");
     search_row.append(&logo);
@@ -319,12 +330,9 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
     preview_image.add_css_class("preview-image");
     preview_image.set_visible(false);
 
-    let preview_video = Video::new();
-    preview_video.add_css_class("preview-video");
-    preview_video.set_autoplay(false);
-    preview_video.set_hexpand(true);
-    preview_video.set_vexpand(true);
-    preview_video.set_visible(false);
+    // Created lazily on first in-pane video playback so startup/idle daemon never
+    // initializes GStreamer/video widget machinery unless actually used.
+    let preview_video: Rc<RefCell<Option<Video>>> = Rc::new(RefCell::new(None));
 
     let preview_text = Label::new(None);
     preview_text.set_xalign(0.0);
@@ -336,7 +344,6 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
 
     let preview_inner = Box::new(Orientation::Vertical, 10);
     preview_inner.append(&preview_image);
-    preview_inner.append(&preview_video);
     preview_inner.append(&preview_text);
 
     let preview_scroll = ScrolledWindow::builder()
@@ -440,6 +447,7 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
         results_host: results_host.clone(),
         results_scroll: scroll.clone(),
         preview: preview.clone(),
+        preview_inner: preview_inner.clone(),
         preview_image: preview_image.clone(),
         preview_video: preview_video.clone(),
         preview_text: preview_text.clone(),
@@ -456,8 +464,11 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
             results: Vec::new(),
             selected: 0,
             rows: Vec::new(),
+            row_thumbs: Vec::new(),
             mode: Mode::Root,
             visible: false,
+            setting_query: false,
+            resize: WindowResize::default(),
             status: String::new(),
             editing: None,
             actions_open: false,
@@ -475,6 +486,7 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
             ask_preview: None,
             ask_label: None,
             thumbs: HashMap::new(),
+            thumb_tick: 0,
             captions: HashMap::new(),
             thumb_miss: HashSet::new(),
             pane: Pane::List,
@@ -492,6 +504,7 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
     start_live_worker(live_rx, live_cancel);
     start_thumb_worker(thumb_rx, thumb_cancel);
     start_hypr_watch();
+    start_app_watch();
     hypr::install_float_rule();
     clipboard::on_ingest(Rc::new(|| {
         SHELL.with(|slot| {
@@ -530,10 +543,13 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
     {
         let shell = shell.clone();
         entry.connect_changed(move |_| {
-            if shell.state.borrow().editing.is_some() {
+            let st = shell.state.borrow();
+            if st.setting_query || st.editing.is_some() {
                 return;
             }
-            if shell.state.borrow().actions_open {
+            let actions_open = st.actions_open;
+            drop(st);
+            if actions_open {
                 shell.refresh_actions();
                 return;
             }
@@ -548,6 +564,11 @@ pub fn build(app: &Application, catalog: Catalog) -> Shell {
         keys.connect_key_pressed(move |_, key, _, mods| shell.on_key(key, mods));
         window.add_controller(keys);
     }
+
+    window.connect_unmap({
+        let state = shell.state.clone();
+        move |_| state.borrow_mut().resize = WindowResize::default()
+    });
 
     window.connect_close_request({
         let shell = shell.clone();
@@ -572,6 +593,7 @@ impl Clone for Shell {
             results_host: self.results_host.clone(),
             results_scroll: self.results_scroll.clone(),
             preview: self.preview.clone(),
+            preview_inner: self.preview_inner.clone(),
             preview_image: self.preview_image.clone(),
             preview_video: self.preview_video.clone(),
             preview_text: self.preview_text.clone(),
@@ -616,8 +638,6 @@ impl Shell {
         self.state.borrow_mut().visible = true;
         self.show_launcher();
         self.enter_mode(mode);
-        self.entry.grab_focus();
-        self.refresh();
     }
 
     fn restore(&self) {
@@ -647,12 +667,37 @@ impl Shell {
             crate::context::Context::default()
         };
         self.state.borrow().catalog.set_context(ctx);
+        if aware && let Some(display) = gtk4::gdk::Display::default() {
+            let shell = self.clone();
+            display
+                .primary_clipboard()
+                .read_text_async(gtk4::gio::Cancellable::NONE, move |res| {
+                    if let Ok(Some(text)) = res {
+                        let text = text.to_string();
+                        if !text.trim().is_empty() && !clipboard::looks_secret(&text) {
+                            shell.state.borrow().catalog.set_context_primary(text);
+                            let should_refresh = {
+                                let st = shell.state.borrow();
+                                st.visible
+                                    && st.mode == Mode::Root
+                                    && st.editing.is_none()
+                                    && !st.actions_open
+                                    && shell.entry.text().trim().is_empty()
+                            };
+                            if should_refresh {
+                                shell.refresh();
+                            }
+                        }
+                    }
+                });
+        }
     }
 
     fn show_launcher(&self) {
         hypr::float_launcher();
-        self.window
-            .set_default_size(crate::WINDOW_WIDTH, crate::WINDOW_HEIGHT);
+        if !self.window.is_visible() {
+            self.set_default_height(crate::WINDOW_HEIGHT);
+        }
         self.window.unmaximize();
         self.window.present();
     }
@@ -675,13 +720,30 @@ impl Shell {
             self.state.borrow().voice.cancel();
         }
         if self.state.borrow().pane != Pane::List
-            && let Some(stream) = self.preview_video.media_stream()
+            && let Some(video) = self.preview_video.borrow().as_ref()
+            && let Some(stream) = video.media_stream()
         {
             stream.pause();
         }
-        self.state.borrow_mut().visible = false;
-        hypr::resize_launcher(crate::WINDOW_WIDTH, crate::WINDOW_HEIGHT);
+        {
+            let mut st = self.state.borrow_mut();
+            st.visible = false;
+            trim_thumbs(&mut st.thumbs, IDLE_THUMBS);
+        }
+        if self.window.is_mapped() {
+            self.resize_window(crate::WINDOW_HEIGHT);
+        }
         self.window.set_visible(false);
+    }
+
+    /// Update the entry during a transition whose caller owns the refresh.
+    fn set_query(&self, query: &str) {
+        if self.entry.text() != query {
+            self.state.borrow_mut().setting_query = true;
+            self.entry.set_text(query);
+            self.state.borrow_mut().setting_query = false;
+        }
+        self.entry.set_position(-1);
     }
 
     fn refresh(&self) {
@@ -958,11 +1020,28 @@ impl Shell {
             height = crate::WINDOW_HEIGHT;
         }
         height = height.clamp(crate::WINDOW_HEIGHT, crate::WINDOW_HEIGHT_MAX);
-        self.window.set_default_size(crate::WINDOW_WIDTH, height);
-        hypr::resize_launcher(crate::WINDOW_WIDTH, height);
+        self.resize_window(height);
+    }
+
+    fn set_default_height(&self, height: i32) {
+        if self.window.default_width() != crate::WINDOW_WIDTH
+            || self.window.default_height() != height
+        {
+            self.window.set_default_size(crate::WINDOW_WIDTH, height);
+        }
+    }
+
+    fn resize_window(&self, height: i32) {
+        self.set_default_height(height);
+        self.state.borrow_mut().resize.apply(height, |height| {
+            hypr::resize_launcher(crate::WINDOW_WIDTH, height)
+        });
     }
 
     fn apply_hypr_windows(&self, event: Option<String>, windows: Vec<crate::item::Item>) {
+        if event.as_deref().is_some_and(hypr::is_config_reloaded_event) {
+            reload_theme();
+        }
         let restore = event.as_deref().is_some_and(hypr::should_restore_media)
             && self.state.borrow().media_restore.is_some();
         if restore {
@@ -1000,6 +1079,12 @@ impl Shell {
         self.sync_chrome();
         rebuild_rows(self);
         self.update_preview();
+        // GTK can map before Hyprland has registered the window for dispatches.
+        if event.as_deref().is_some_and(hypr::is_launcher_open_event)
+            && self.state.borrow().resize.applied_height.is_none()
+        {
+            self.fit_window();
+        }
     }
 
     fn show_preview_image(&self, path: &std::path::Path) {
@@ -1019,9 +1104,12 @@ impl Shell {
 
     fn cached_texture(&self, path: &std::path::Path) -> Option<Texture> {
         let mtime = crate::preview::mtime_secs(path);
-        let st = self.state.borrow();
-        st.thumbs.get(path).and_then(|cached| {
+        let mut st = self.state.borrow_mut();
+        st.thumb_tick = st.thumb_tick.wrapping_add(1);
+        let tick = st.thumb_tick;
+        st.thumbs.get_mut(path).and_then(|cached| {
             if cached.mtime == mtime {
+                cached.last_used = tick;
                 Some(cached.texture.clone())
             } else {
                 None
@@ -1067,26 +1155,34 @@ impl Shell {
 
     fn apply_thumb(&self, path: PathBuf, texture: Texture) {
         let mtime = crate::preview::mtime_secs(&path);
-        let (visible, selected_is, in_results) = {
+        let (visible, selected_is, row_images) = {
             let mut st = self.state.borrow_mut();
             st.thumb_miss.remove(&path);
+            st.thumb_tick = st.thumb_tick.wrapping_add(1);
+            let tick = st.thumb_tick;
             st.thumbs.insert(
                 path.clone(),
                 CachedThumb {
                     mtime,
+                    last_used: tick,
                     texture: texture.clone(),
                 },
             );
+            trim_thumbs(&mut st.thumbs, MAX_THUMBS);
             let selected_is = st
                 .results
                 .get(st.selected)
                 .and_then(|row| row.live.thumb_path())
                 .is_some_and(|live| live == path);
-            let in_results = st
-                .results
+            let row_images: Vec<Image> = st
+                .row_thumbs
                 .iter()
-                .any(|row| row.live.thumb_path().is_some_and(|live| live == path));
-            (st.visible, selected_is, in_results)
+                .filter_map(|slot| {
+                    let (slot_path, img) = slot.as_ref()?;
+                    (slot_path == &path).then(|| img.clone())
+                })
+                .collect();
+            (st.visible, selected_is, row_images)
         };
         if !visible {
             return;
@@ -1095,14 +1191,18 @@ impl Shell {
             self.preview_image.set_paintable(Some(&texture));
             self.preview_image.set_visible(true);
         }
-        if in_results {
-            rebuild_rows(self);
+        // Patch matching row thumbnails in place without tearing down the result list.
+        for img in row_images {
+            img.set_paintable(Some(&texture));
         }
     }
 
     fn apply_caption(&self, path: PathBuf, text: String) {
         let selected = {
             let mut st = self.state.borrow_mut();
+            if st.captions.len() >= MAX_CAPTIONS && !st.captions.contains_key(&path) {
+                st.captions.clear();
+            }
             st.captions.insert(path.clone(), text.clone());
             st.visible
                 && st
@@ -1114,6 +1214,28 @@ impl Shell {
         if selected {
             self.update_preview();
         }
+    }
+
+    fn hide_preview_video(&self) {
+        if let Some(video) = self.preview_video.borrow().as_ref() {
+            video.set_visible(false);
+        }
+    }
+
+    fn ensure_preview_video(&self) -> Video {
+        if let Some(video) = self.preview_video.borrow().as_ref() {
+            return video.clone();
+        }
+        let video = Video::new();
+        video.add_css_class("preview-video");
+        video.set_autoplay(false);
+        video.set_hexpand(true);
+        video.set_vexpand(true);
+        video.set_visible(false);
+        self.preview_inner
+            .insert_child_after(&video, Some(&self.preview_image));
+        *self.preview_video.borrow_mut() = Some(video.clone());
+        video
     }
 
     fn update_preview(&self) {
@@ -1131,11 +1253,11 @@ impl Shell {
         };
         match crate::preview::for_item(&item) {
             crate::preview::Preview::None => {
-                self.preview_video.set_visible(false);
+                self.hide_preview_video();
                 self.preview.set_visible(false);
             }
             crate::preview::Preview::Text(text) => {
-                self.preview_video.set_visible(false);
+                self.hide_preview_video();
                 self.preview_image.set_visible(false);
                 self.preview_text.set_text(&text);
                 self.preview_text.set_visible(true);
@@ -1143,7 +1265,7 @@ impl Shell {
             }
             crate::preview::Preview::Image(path) => {
                 if self.state.borrow().pane != Pane::Media {
-                    self.preview_video.set_visible(false);
+                    self.hide_preview_video();
                 }
                 self.show_preview_image(&path);
                 self.preview_text.set_text(&path.to_string_lossy());
@@ -1152,7 +1274,7 @@ impl Shell {
             }
             crate::preview::Preview::Media { path, hint } => {
                 if self.state.borrow().pane != Pane::Media {
-                    self.preview_video.set_visible(false);
+                    self.hide_preview_video();
                     self.show_preview_image(&path);
                 }
                 let caption = self.state.borrow().captions.get(&path).cloned();
@@ -1184,8 +1306,7 @@ impl Shell {
             return;
         };
         self.exit_media_pane();
-        self.entry.set_text(&snap.query);
-        self.entry.set_position(-1);
+        self.set_query(&snap.query);
         {
             let mut st = self.state.borrow_mut();
             st.visible = true;
@@ -1213,11 +1334,13 @@ impl Shell {
         if self.state.borrow().pane == Pane::List {
             return;
         }
-        if let Some(stream) = self.preview_video.media_stream() {
-            stream.pause();
+        if let Some(video) = self.preview_video.borrow().as_ref() {
+            if let Some(stream) = video.media_stream() {
+                stream.pause();
+            }
+            video.set_filename(Option::<&str>::None);
+            video.set_visible(false);
         }
-        self.preview_video.set_filename(Option::<&str>::None);
-        self.preview_video.set_visible(false);
         self.preview_image.set_pixel_size(240);
         self.preview.remove_css_class("preview-expanded");
         self.preview.set_hexpand(false);
@@ -1232,10 +1355,11 @@ impl Shell {
         if !crate::preview::gstreamer_available() {
             return false;
         }
+        let video = self.ensure_preview_video();
         let file = gtk4::gio::File::for_path(path);
-        self.preview_video.set_file(Some(&file));
-        self.preview_video.set_autoplay(true);
-        self.preview_video.set_visible(true);
+        video.set_file(Some(&file));
+        video.set_autoplay(true);
+        video.set_visible(true);
         self.preview_image.set_visible(false);
         self.preview.add_css_class("preview-expanded");
         self.preview.set_hexpand(true);
@@ -1243,7 +1367,7 @@ impl Shell {
         self.preview.set_visible(true);
         self.results_scroll.set_visible(false);
         self.state.borrow_mut().pane = Pane::Media;
-        if let Some(stream) = self.preview_video.media_stream() {
+        if let Some(stream) = video.media_stream() {
             stream.play();
         }
         self.fit_window();
@@ -1261,7 +1385,9 @@ impl Shell {
     }
 
     fn toggle_in_pane_media(&self) {
-        if let Some(stream) = self.preview_video.media_stream() {
+        if let Some(video) = self.preview_video.borrow().as_ref()
+            && let Some(stream) = video.media_stream()
+        {
             if stream.is_playing() {
                 stream.pause();
             } else {
@@ -1410,8 +1536,7 @@ impl Shell {
                     {
                         crate::ai::new_chat();
                         self.set_status("New chat");
-                        self.entry.set_text("? ");
-                        self.entry.set_position(-1);
+                        self.set_query(Mode::Ask.prefix());
                         self.refresh();
                     } else if self.state.borrow().mode != Mode::Root {
                         self.enter_mode(Mode::Root);
@@ -1424,6 +1549,14 @@ impl Shell {
                     self.move_selection(1);
                     Propagation::Stop
                 }
+                Key::j
+                    if mods.contains(ModifierType::CONTROL_MASK)
+                        && !mods.contains(ModifierType::ALT_MASK)
+                        && self.state.borrow().editing.is_none() =>
+                {
+                    self.move_selection(1);
+                    Propagation::Stop
+                }
                 Key::Page_Down if self.state.borrow().editing.is_none() => {
                     self.move_selection(8);
                     Propagation::Stop
@@ -1432,9 +1565,56 @@ impl Shell {
                     self.move_selection(-1);
                     Propagation::Stop
                 }
+                Key::p
+                    if mods.contains(ModifierType::CONTROL_MASK)
+                        && !mods.contains(ModifierType::ALT_MASK)
+                        && self.state.borrow().editing.is_none() =>
+                {
+                    self.move_selection(-1);
+                    Propagation::Stop
+                }
                 Key::Page_Up if self.state.borrow().editing.is_none() => {
                     self.move_selection(-8);
                     Propagation::Stop
+                }
+                Key::_1
+                | Key::_2
+                | Key::_3
+                | Key::_4
+                | Key::_5
+                | Key::_6
+                | Key::_7
+                | Key::_8
+                | Key::_9
+                    if mods.contains(ModifierType::ALT_MASK)
+                        && !mods.contains(ModifierType::CONTROL_MASK)
+                        && self.state.borrow().editing.is_none()
+                        && !self.state.borrow().actions_open =>
+                {
+                    let idx = match key {
+                        Key::_1 => 0,
+                        Key::_2 => 1,
+                        Key::_3 => 2,
+                        Key::_4 => 3,
+                        Key::_5 => 4,
+                        Key::_6 => 5,
+                        Key::_7 => 6,
+                        Key::_8 => 7,
+                        Key::_9 => 8,
+                        _ => 0,
+                    };
+                    let has = self.state.borrow().results.len() > idx;
+                    if has {
+                        {
+                            let mut st = self.state.borrow_mut();
+                            st.selected = idx;
+                            paint_selection(&st);
+                        }
+                        self.activate();
+                        Propagation::Stop
+                    } else {
+                        Propagation::Proceed
+                    }
                 }
                 Key::space | Key::KP_Space => {
                     if self.state.borrow().editing.is_some() || self.state.borrow().actions_open {
@@ -1561,7 +1741,8 @@ impl Shell {
         };
         let (_, rest) = Mode::parse(&query);
         let learn = !in_extension
-            && matches!(mode, Mode::Root | Mode::Windows)
+            && mode == Mode::Root
+            && crate::choices::is_learnable(&item.id)
             && !matches!(
                 item.action,
                 Action::Extension { .. }
@@ -1591,6 +1772,7 @@ impl Shell {
                 && let Some(name) = alias_typed(&self.entry.text())
             {
                 self.apply_alias(id, &name);
+                self.refresh();
             }
             return;
         }
@@ -1891,8 +2073,7 @@ impl Shell {
         self.state.borrow_mut().editing = None;
         self.state.borrow_mut().pending_alias = None;
         self.state.borrow_mut().status.clear();
-        self.entry.set_text(mode.prefix());
-        self.entry.set_position(-1);
+        self.set_query(mode.prefix());
         self.entry.grab_focus();
         self.refresh();
     }
@@ -1968,7 +2149,6 @@ impl Shell {
         self.state.borrow().catalog.set_alias(id, name);
         self.state.borrow_mut().pending_alias = None;
         self.set_status(format!("Alias “{name}” set"));
-        self.refresh();
     }
 
     fn toggle_actions(&self) {
@@ -2000,7 +2180,7 @@ impl Shell {
         };
         self.state.borrow_mut().actions = actions;
         self.entry.set_placeholder_text(Some("Filter actions…"));
-        self.entry.set_text("");
+        self.set_query("");
         self.entry.grab_focus();
         self.paint_actions();
         self.action_panel.set_visible(true);
@@ -2026,8 +2206,7 @@ impl Shell {
             self.action_list.remove(&child);
         }
         if restore {
-            self.entry.set_text(&saved);
-            self.entry.set_position(-1);
+            self.set_query(&saved);
             self.entry.grab_focus();
             self.refresh();
         }
@@ -2137,19 +2316,18 @@ impl Shell {
                 } else {
                     format!("Unpinned {}", item.title)
                 });
-                self.refresh();
             }
             PanelKind::SetAlias => {
                 let typed = filter.trim();
                 if !typed.is_empty() && !typed.eq_ignore_ascii_case("set alias") {
-                    self.close_actions();
                     self.apply_alias(&item.id, typed);
+                    self.close_actions();
                 } else {
                     self.state.borrow_mut().pending_alias = Some(item.id.clone());
-                    self.close_actions();
-                    self.entry.set_text("alias:");
-                    self.entry.set_position(-1);
+                    self.close_actions_inner(false);
+                    self.set_query("alias:");
                     self.set_status(format!("Type an alias for {}", item.title));
+                    self.refresh();
                 }
             }
             PanelKind::Copy(text) => {
@@ -2192,7 +2370,6 @@ impl Shell {
                 }
                 self.close_actions();
                 self.set_status("Pinned clipboard entry");
-                self.refresh();
             }
             PanelKind::ClipUnpin(id) => {
                 {
@@ -2203,7 +2380,6 @@ impl Shell {
                 }
                 self.close_actions();
                 self.set_status("Unpinned clipboard entry");
-                self.refresh();
             }
             PanelKind::ClipRename(id) => {
                 self.close_actions();
@@ -2403,8 +2579,7 @@ impl Shell {
     fn show_ai_reply(&self, text: String, source: String) {
         let _ = text;
         self.set_status(source);
-        self.entry.set_text("");
-        self.state.borrow_mut().mode = Mode::Ask;
+        self.set_query("");
         self.refresh();
         self.paint_transcript();
         self.fit_window();
@@ -2813,8 +2988,7 @@ impl Shell {
         } else {
             text.clone()
         };
-        self.entry.set_text(&filled);
-        self.entry.set_position(-1);
+        self.set_query(&filled);
         self.entry.grab_focus();
         self.set_status("Dictation captured · edit, then Enter · Ctrl+K to paste with wtype");
         self.refresh();
@@ -2958,6 +3132,9 @@ impl Shell {
             .settings
             .borrow_mut()
             .apply(id, &typed);
+        if id == "set:omarchy-theme" {
+            reload_theme();
+        }
         self.set_status(msg);
         self.refresh();
     }
@@ -3095,7 +3272,11 @@ fn push_ui(inbox: &Arc<Mutex<Vec<UiMsg>>>, msg: UiMsg) {
                         }
                         UiMsg::Caption { path, text } => shell.apply_caption(path, text),
                         UiMsg::ThumbMiss(path) => {
-                            shell.state.borrow_mut().thumb_miss.insert(path);
+                            let mut st = shell.state.borrow_mut();
+                            if st.thumb_miss.len() >= MAX_THUMB_MISS {
+                                st.thumb_miss.clear();
+                            }
+                            st.thumb_miss.insert(path);
                         }
                         UiMsg::Windows { event, windows } => {
                             shell.apply_hypr_windows(event, windows)
@@ -3114,6 +3295,19 @@ fn start_live_worker(rx: mpsc::Receiver<LiveJob>, cancel: Arc<files::Cancel>) {
         while let Ok(mut job) = rx.recv() {
             while let Ok(next) = rx.try_recv() {
                 job = next;
+            }
+            // Brief debounce for file/content walks so fast typing does not fork
+            // and SIGKILL `fd`/`rg` on every intermediate character.
+            if matches!(job.mode, Mode::Files | Mode::Content)
+                || crate::content::term_from_query(&job.query).is_some()
+                || (job.mode == Mode::Root && {
+                    let parsed = files::parse_query(&job.query);
+                    parsed.explicit || parsed.path_like || !parsed.extensions.is_empty()
+                })
+            {
+                while let Ok(next) = rx.recv_timeout(std::time::Duration::from_millis(55)) {
+                    job = next;
+                }
             }
             cancel.reset();
             let extras = files::with_cancel(cancel.clone(), || {
@@ -3247,6 +3441,39 @@ fn start_hypr_watch() {
     hypr::watch(move |event, windows| push_ui(&inbox, UiMsg::Windows { event, windows }));
 }
 
+fn start_app_watch() {
+    let watcher = crate::desktop::AppWatcher::start(Rc::new(|| {
+        SHELL.with(|slot| {
+            if let Some(shell) = slot.borrow().as_ref() {
+                let visible = {
+                    let mut st = shell.state.borrow_mut();
+                    st.catalog.reload_apps();
+                    st.visible && st.editing.is_none() && !st.actions_open
+                };
+                if visible {
+                    shell.refresh();
+                }
+            }
+        });
+    }));
+    APP_WATCHER.with(|slot| *slot.borrow_mut() = Some(watcher));
+}
+
+fn trim_thumbs(cache: &mut HashMap<PathBuf, CachedThumb>, cap: usize) {
+    if cache.len() <= cap {
+        return;
+    }
+    let mut order: Vec<(u64, PathBuf)> = cache
+        .iter()
+        .map(|(path, entry)| (entry.last_used, path.clone()))
+        .collect();
+    order.sort_by_key(|(used, _)| *used);
+    let drop_count = cache.len().saturating_sub(cap);
+    for (_, path) in order.into_iter().take(drop_count) {
+        cache.remove(&path);
+    }
+}
+
 fn rebuild_rows(shell: &Shell) {
     let host = &shell.results_host;
     while let Some(child) = host.last_child() {
@@ -3256,6 +3483,7 @@ fn rebuild_rows(shell: &Shell) {
     {
         let mut st = shell.state.borrow_mut();
         st.rows.clear();
+        st.row_thumbs.clear();
         st.ask_label = None;
         if st.editing.is_some() {
             return;
@@ -3293,7 +3521,7 @@ fn rebuild_rows(shell: &Shell) {
                 }
             });
             let answer = streamed.clone().or_else(|| item.inline_answer());
-            let (row, answer_label) = result_row(
+            let (row, answer_label, row_thumb) = result_row(
                 &item,
                 &live,
                 idx == selected,
@@ -3305,6 +3533,7 @@ fn rebuild_rows(shell: &Shell) {
             }
             host.append(&row);
             st.rows.push(row);
+            st.row_thumbs.push(row_thumb);
         }
     }
 
@@ -3365,7 +3594,7 @@ impl Shell {
             st.extension = Some(session);
             st.extension_gen
         };
-        self.entry.set_text("");
+        self.set_query("");
         self.entry.grab_focus();
         self.set_status("Starting extension…");
         self.sync_chrome();
@@ -3707,7 +3936,8 @@ impl Shell {
     }
 
     fn begin_confirm_alert(&self, id: u64, params: &serde_json::Value) {
-        if let Some(prev) = self.state.borrow_mut().pending_confirm.take()
+        let previous = self.state.borrow_mut().pending_confirm.take();
+        if let Some(prev) = previous
             && let Some(session) = &self.state.borrow().extension
         {
             session.respond(prev.id, Ok(serde_json::json!({"confirmed": false})));
@@ -3719,7 +3949,7 @@ impl Shell {
             format!("{} — {}", prompt.title, prompt.message)
         };
         self.state.borrow_mut().pending_confirm = Some(PendingConfirm { id, prompt });
-        self.entry.set_text("");
+        self.set_query("");
         self.set_status(status);
         self.refresh_extension();
     }
@@ -4002,7 +4232,7 @@ fn result_row(
     selected: bool,
     thumb: Option<&Texture>,
     answer: Option<&str>,
-) -> (Box, Option<Label>) {
+) -> (Box, Option<Label>, Option<(PathBuf, Image)>) {
     let row = Box::new(Orientation::Horizontal, 8);
     row.add_css_class("row");
     if selected {
@@ -4057,7 +4287,10 @@ fn result_row(
             Icon::None => Image::from_icon_name(kind_icon(item.kind)),
         }
     };
-    icon.set_pixel_size(if live.thumb_path().is_some() { 48 } else { 28 });
+    let row_thumb = live
+        .thumb_path()
+        .map(|path| (path.to_path_buf(), icon.clone()));
+    icon.set_pixel_size(if live.thumb_path().is_some() { 44 } else { 26 });
     icon.set_valign(Align::Center);
     icon.add_css_class("icon-wrap");
     row.append(&icon);
@@ -4143,7 +4376,7 @@ fn result_row(
     pill.set_valign(Align::Center);
     row.append(&pill);
 
-    (row, answer_label)
+    (row, answer_label, row_thumb)
 }
 
 fn empty_state(entry: &Entry) -> (Box, Label, Label) {
@@ -4659,24 +4892,112 @@ fn tick_particles(bits: &mut [Particle]) {
     }
 }
 
-fn load_css() {
-    let provider = CssProvider::new();
-    provider.load_from_data(CSS);
+thread_local! {
+    static THEME_CSS: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+    static THEME_WATCHER: RefCell<Option<crate::omarchy::ThemeWatcher>> = const { RefCell::new(None) };
+    static APP_WATCHER: RefCell<Option<crate::desktop::AppWatcher>> = const { RefCell::new(None) };
+}
+
+fn load_css(follow_omarchy: bool) {
+    let base = CssProvider::new();
+    base.load_from_data(CSS);
+    let override_css = CssProvider::new();
+    apply_omarchy_css(&override_css, follow_omarchy);
     if let Some(display) = gtk4::gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
-            &provider,
+            &base,
             STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &override_css,
+            STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
     }
+    THEME_CSS.with(|slot| *slot.borrow_mut() = Some(override_css));
+    let watcher = crate::omarchy::ThemeWatcher::start(Rc::new(reload_theme));
+    THEME_WATCHER.with(|slot| *slot.borrow_mut() = Some(watcher));
+}
+
+pub fn reload_theme() {
+    let follow = SHELL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|shell| {
+                shell
+                    .state
+                    .borrow()
+                    .catalog
+                    .settings
+                    .borrow()
+                    .general
+                    .follow_omarchy_theme
+            })
+            .unwrap_or(true)
+    });
+    THEME_CSS.with(|slot| {
+        if let Some(provider) = slot.borrow().as_ref() {
+            apply_omarchy_css(provider, follow);
+        }
+    });
+}
+
+fn apply_omarchy_css(provider: &CssProvider, follow_omarchy: bool) {
+    if !follow_omarchy {
+        provider.load_from_data("");
+        return;
+    }
+    let palette = crate::omarchy::load_palette();
+    let rounding = hypr::decoration_rounding();
+    let css = crate::omarchy::build_css_override(palette.as_ref(), rounding);
+    provider.load_from_data(&css);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Shortcut, for_each_live_thumb, shortcut, thumb_rows_in_view, unique_thumb_paths};
+    use super::{
+        Shortcut, WindowResize, for_each_live_thumb, shortcut, thumb_rows_in_view,
+        unique_thumb_paths,
+    };
     use crate::files::Cancel;
     use gtk4::gdk::{Key, ModifierType};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resize_skips_heights_already_applied_to_this_window() {
+        let mut window = WindowResize::default();
+        let mut requests = Vec::new();
+        let mut resize = |height| {
+            requests.push(height);
+            true
+        };
+        window.apply(400, &mut resize);
+        window.apply(400, &mut resize);
+        window.apply(640, &mut resize);
+        window.apply(640, &mut resize);
+        window = WindowResize::default();
+        window.apply(640, &mut resize);
+        assert_eq!(requests, [400, 640, 640]);
+    }
+
+    #[test]
+    fn resize_retries_after_failure_even_if_returning_to_an_earlier_height() {
+        let mut window = WindowResize::default();
+        window.apply(400, |_| true);
+        window.apply(640, |_| false);
+        let mut attempts = 0;
+        window.apply(400, |_| {
+            attempts += 1;
+            false
+        });
+        window.apply(400, |_| {
+            attempts += 1;
+            true
+        });
+        window.apply(400, |_| panic!("acknowledged height should be reused"));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn ctrl_k_is_actions_even_with_caps() {

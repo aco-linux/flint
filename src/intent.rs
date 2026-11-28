@@ -116,6 +116,18 @@ pub fn resolve(query: &str) -> Meaning {
 }
 
 pub fn resolve_with(query: &str, extra_lexicon: &[&str]) -> Meaning {
+    resolve_with_iter(query, extra_lexicon.iter().copied())
+}
+
+/// Zero-allocation variant for pre-lowercased owned slices (e.g. `Catalog::lexicon`).
+pub fn resolve_with_owned(query: &str, extra_lexicon: &[String]) -> Meaning {
+    resolve_with_iter(query, extra_lexicon.iter().map(String::as_str))
+}
+
+fn resolve_with_iter<'a, I>(query: &str, extra_lexicon: I) -> Meaning
+where
+    I: IntoIterator<Item = &'a str> + Clone,
+{
     let q = query.trim().to_ascii_lowercase();
     let mut meaning = Meaning {
         intents: Vec::new(),
@@ -170,8 +182,16 @@ pub fn resolve_with(query: &str, extra_lexicon: &[&str]) -> Meaning {
     meaning.intents.dedup_by(|a, b| a.kind == b.kind);
 
     if meaning.corrected.is_none() && q.chars().count() >= 4 && single {
-        meaning.corrected =
-            swap_in_lexicon(&q, extra_lexicon).or_else(|| suggest(&q, extra_lexicon));
+        let exact_known = LEXICON.iter().any(|w| *w == q)
+            || extra_lexicon
+                .clone()
+                .into_iter()
+                .any(|w| w.eq_ignore_ascii_case(&q));
+        if !exact_known {
+            meaning.corrected = swap_in_lexicon_iter(&q, extra_lexicon.clone()).or_else(|| {
+                closest(&q, LEXICON.iter().copied().chain(extra_lexicon)).map(|(word, _)| word)
+            });
+        }
     }
     if let Some(corrected) = meaning.corrected.clone()
         && corrected != q
@@ -291,47 +311,111 @@ fn match_word(query: &str, word: &str, min_len: usize) -> Option<u32> {
     if query.starts_with(word) && word.len() >= min_len {
         return Some(9_000);
     }
-    let distance = damerau(query, word);
-    if distance == 1 && query.len() >= 4 {
+    // Only allow typo recovery on longer intent words (`weather`, `forecast`, `calendar`,
+    // `email`, `temperature`) so short 4-letter words like `rain`, `snow`, `time`, `mail`
+    // do not hijack unrelated queries (`plain`, `train`, `show`, `main`, `slow`).
+    let max_d = if word.len() >= 6 && query.len() >= 5 {
+        2
+    } else if word.len() >= 5 && query.len() >= 4 {
+        1
+    } else {
+        0
+    };
+    if max_d == 0 {
+        return None;
+    }
+    let distance = damerau_bounded(query, word, max_d);
+    if distance == 1 && word.len() >= 5 && query.len() >= 4 {
         return Some(8_000);
     }
-    if distance == 2 && query.len() >= 5 {
+    if distance == 2 && word.len() >= 6 && query.len() >= 5 {
         return Some(4_500);
     }
     None
 }
 
 /// One adjacent transposition of `query` that is already a known word.
-/// `weahter` → `weather` without walking Damerau against the whole catalog.
+/// Zero-allocation O(N) check per lexicon word.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn swap_in_lexicon(query: &str, extra_lexicon: &[&str]) -> Option<String> {
     let q = query.trim().to_ascii_lowercase();
-    adjacent_swaps(&q).into_iter().find(|swapped| {
-        LEXICON.iter().any(|word| *word == swapped)
-            || extra_lexicon
-                .iter()
-                .any(|word| word.eq_ignore_ascii_case(swapped))
-    })
+    swap_in_lexicon_iter(&q, extra_lexicon.iter().copied())
 }
 
-pub fn adjacent_swaps(query: &str) -> Vec<String> {
-    let mut chars: Vec<char> = query.chars().collect();
-    if chars.len() < 2 {
-        return Vec::new();
+fn swap_in_lexicon_iter<'a, I>(q_lc: &str, extra_lexicon: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if q_lc.len() < 2 {
+        return None;
     }
-    let mut out = Vec::with_capacity(chars.len() - 1);
-    for i in 0..chars.len() - 1 {
-        chars.swap(i, i + 1);
-        out.push(chars.iter().collect());
-        chars.swap(i, i + 1);
+    for word in LEXICON {
+        if word.len() == q_lc.len() && is_adjacent_swap(q_lc, word) {
+            return Some((*word).to_string());
+        }
     }
-    out
+    for word in extra_lexicon {
+        let trimmed = word.trim();
+        if trimmed.len() == q_lc.len() && is_adjacent_swap_ci(q_lc, trimmed) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
+/// Zero-allocation adjacent transposition check (exact case).
 pub fn is_adjacent_swap(a: &str, b: &str) -> bool {
     if a.len() != b.len() || a == b {
         return false;
     }
-    adjacent_swaps(a).iter().any(|swapped| swapped == b)
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let Some(i) = ab.iter().zip(bb.iter()).position(|(x, y)| x != y) else {
+            return false;
+        };
+        return i + 1 < ab.len()
+            && ab[i] == bb[i + 1]
+            && ab[i + 1] == bb[i]
+            && ab[i + 2..] == bb[i + 2..];
+    }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.len() != bc.len() {
+        return false;
+    }
+    let Some(i) = ac.iter().zip(bc.iter()).position(|(x, y)| x != y) else {
+        return false;
+    };
+    i + 1 < ac.len() && ac[i] == bc[i + 1] && ac[i + 1] == bc[i] && ac[i + 2..] == bc[i + 2..]
+}
+
+fn is_adjacent_swap_ci(a_lc: &str, b: &str) -> bool {
+    if a_lc.is_ascii() && b.is_ascii() {
+        let ab = a_lc.as_bytes();
+        let bb = b.as_bytes();
+        if ab.len() != bb.len() {
+            return false;
+        }
+        let Some(i) = ab
+            .iter()
+            .zip(bb.iter())
+            .position(|(x, y)| *x != y.to_ascii_lowercase())
+        else {
+            return false;
+        };
+        if i + 1 >= ab.len()
+            || ab[i] != bb[i + 1].to_ascii_lowercase()
+            || ab[i + 1] != bb[i].to_ascii_lowercase()
+        {
+            return false;
+        }
+        return ab[i + 2..]
+            .iter()
+            .zip(bb[i + 2..].iter())
+            .all(|(x, y)| *x == y.to_ascii_lowercase());
+    }
+    is_adjacent_swap(a_lc, &b.to_ascii_lowercase())
 }
 
 pub fn allowed_distance(query_len: usize) -> u32 {
@@ -344,6 +428,7 @@ pub fn allowed_distance(query_len: usize) -> u32 {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn suggest(query: &str, extra_lexicon: &[&str]) -> Option<String> {
     closest(
         query,
@@ -357,23 +442,33 @@ where
     I: IntoIterator<Item = &'a str>,
 {
     let q = query.trim().to_ascii_lowercase();
-    let allowed = allowed_distance(q.chars().count());
+    let q_chars = q.chars().count();
+    let allowed = allowed_distance(q_chars);
     if allowed == 0 {
         return None;
     }
     let mut best: Option<(u32, String)> = None;
-    for word in words {
-        let word = word.trim().to_ascii_lowercase();
-        if word.len() < 4 {
+    for raw in words {
+        let trimmed = raw.trim();
+        if trimmed.len() < 4 {
             continue;
         }
-        let d = damerau(&q, &word);
+        // Fast length guard avoids allocating/lowercasing wildly different words.
+        if trimmed.is_ascii() && q.is_ascii() && trimmed.len().abs_diff(q.len()) > allowed as usize
+        {
+            continue;
+        }
+        let d = if trimmed.is_ascii() && q.is_ascii() {
+            damerau_ascii_ci(&q, trimmed, allowed)
+        } else {
+            damerau_bounded(&q, &trimmed.to_ascii_lowercase(), allowed)
+        };
         if d == 0 || d > allowed {
             continue;
         }
-        let rank = d.saturating_mul(10) + word.len().abs_diff(q.len()) as u32;
+        let rank = d.saturating_mul(10) + trimmed.len().abs_diff(q.len()) as u32;
         if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
-            best = Some((rank, word));
+            best = Some((rank, trimmed.to_ascii_lowercase()));
         }
     }
     best.map(|(rank, word)| (word, rank))
@@ -390,57 +485,185 @@ pub fn title_typo_score(query: &str, title: &str) -> Option<u32> {
 
 /// Like [`title_typo_score`], but `q` and `title` must already be lowercased.
 pub fn title_typo_score_lc(q: &str, title: &str) -> Option<u32> {
-    if q.len() < 4 || title.is_empty() {
+    let q_len = q.len();
+    if q_len < 4 || title.is_empty() {
         return None;
     }
-    let first = title.split_whitespace().next().unwrap_or(title);
-    let distance = damerau(q, first).min(damerau(q, title));
-    let allowed = allowed_distance(q.len());
-    if distance == 0 || distance > allowed {
-        return None;
-    }
-    if distance == 1 {
-        Some(1_800)
+    let allowed = allowed_distance(if q.is_ascii() {
+        q_len
     } else {
-        Some(700)
+        q.chars().count()
+    });
+    if allowed == 0 {
+        return None;
     }
+    let mut best = allowed + 1;
+    if title.len().abs_diff(q_len) <= allowed as usize {
+        best = best.min(damerau_bounded(q, title, allowed));
+    }
+    if best > 1 {
+        for word in title.split(|c: char| !c.is_alphanumeric()) {
+            if word.len() < 4 || word.len().abs_diff(q_len) > allowed as usize {
+                continue;
+            }
+            best = best.min(damerau_bounded(q, word, allowed));
+            if best <= 1 {
+                break;
+            }
+        }
+    }
+    if best == 0 || best > allowed {
+        return None;
+    }
+    if best == 1 { Some(1_800) } else { Some(700) }
 }
 
-/// Damerau–Levenshtein (insert, delete, substitute, transpose). ASCII-oriented.
+/// Damerau–Levenshtein (insert, delete, substitute, transpose).
+/// Stack-allocated for strings up to 64 bytes/chars (zero heap allocation).
 pub fn damerau(a: &str, b: &str) -> u32 {
+    damerau_bounded(a, b, 4)
+}
+
+/// Bounded Damerau–Levenshtein returning `max_dist + 1` early when distance exceeds `max_dist`.
+pub fn damerau_bounded(a: &str, b: &str, max_dist: u32) -> u32 {
+    if a.is_ascii() && b.is_ascii() {
+        return damerau_bytes(a.as_bytes(), b.as_bytes(), max_dist, false);
+    }
+    damerau_unicode(a, b, max_dist)
+}
+
+fn damerau_ascii_ci(a_lc: &str, b: &str, max_dist: u32) -> u32 {
+    damerau_bytes(a_lc.as_bytes(), b.as_bytes(), max_dist, true)
+}
+
+fn damerau_bytes(a: &[u8], b: &[u8], max_dist: u32, b_ci: bool) -> u32 {
+    let n = a.len();
+    let m = b.len();
+    let over = max_dist.saturating_add(1);
+    if n == 0 {
+        return (m as u32).min(over);
+    }
+    if m == 0 {
+        return (n as u32).min(over);
+    }
+    if n.abs_diff(m) > max_dist as usize {
+        return over;
+    }
+    if m <= 64 {
+        let mut prev_prev = [0u32; 65];
+        let mut prev = [0u32; 65];
+        let mut curr = [0u32; 65];
+        for (j, slot) in prev.iter_mut().enumerate().take(m + 1) {
+            *slot = j as u32;
+        }
+        for i in 1..=n {
+            let ai = a[i - 1];
+            let ai_prev = if i > 1 { a[i - 2] } else { 0 };
+            curr[0] = i as u32;
+            let mut row_min = curr[0];
+            for j in 1..=m {
+                let bj = if b_ci {
+                    b[j - 1].to_ascii_lowercase()
+                } else {
+                    b[j - 1]
+                };
+                let cost = u32::from(ai != bj);
+                let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+                if i > 1 && j > 1 {
+                    let bj_prev = if b_ci {
+                        b[j - 2].to_ascii_lowercase()
+                    } else {
+                        b[j - 2]
+                    };
+                    if ai == bj_prev && ai_prev == bj {
+                        best = best.min(prev_prev[j - 2] + 1);
+                    }
+                }
+                curr[j] = best;
+                row_min = row_min.min(best);
+            }
+            if row_min > max_dist {
+                return over;
+            }
+            prev_prev[..=m].copy_from_slice(&prev[..=m]);
+            prev[..=m].copy_from_slice(&curr[..=m]);
+        }
+        return prev[m].min(over);
+    }
+    let mut prev_prev = vec![0u32; m + 1];
+    let mut prev: Vec<u32> = (0..=m as u32).collect();
+    let mut curr = vec![0u32; m + 1];
+    for i in 1..=n {
+        let ai = a[i - 1];
+        curr[0] = i as u32;
+        let mut row_min = curr[0];
+        for j in 1..=m {
+            let bj = if b_ci {
+                b[j - 1].to_ascii_lowercase()
+            } else {
+                b[j - 1]
+            };
+            let cost = u32::from(ai != bj);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 {
+                let bj_prev = if b_ci {
+                    b[j - 2].to_ascii_lowercase()
+                } else {
+                    b[j - 2]
+                };
+                if ai == bj_prev && a[i - 2] == bj {
+                    best = best.min(prev_prev[j - 2] + 1);
+                }
+            }
+            curr[j] = best;
+            row_min = row_min.min(best);
+        }
+        if row_min > max_dist {
+            return over;
+        }
+        prev_prev.copy_from_slice(&prev);
+        prev.copy_from_slice(&curr);
+    }
+    prev[m].min(over)
+}
+
+fn damerau_unicode(a: &str, b: &str, max_dist: u32) -> u32 {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let n = a.len();
     let m = b.len();
+    let over = max_dist.saturating_add(1);
     if n == 0 {
-        return m as u32;
+        return (m as u32).min(over);
     }
     if m == 0 {
-        return n as u32;
+        return (n as u32).min(over);
     }
-    if n.abs_diff(m) > 4 {
-        return 5;
+    if n.abs_diff(m) > max_dist as usize {
+        return over;
     }
     let mut prev_prev = vec![0u32; m + 1];
     let mut prev = (0..=m as u32).collect::<Vec<_>>();
     let mut curr = vec![0u32; m + 1];
     for i in 1..=n {
         curr[0] = i as u32;
+        let mut row_min = curr[0];
         for j in 1..=m {
             let cost = u32::from(a[i - 1] != b[j - 1]);
-            let del = prev[j] + 1;
-            let ins = curr[j - 1] + 1;
-            let sub = prev[j - 1] + cost;
-            let mut best = del.min(ins).min(sub);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 best = best.min(prev_prev[j - 2] + 1);
             }
             curr[j] = best;
+            row_min = row_min.min(best);
         }
-        prev_prev.clone_from(&prev);
-        prev.clone_from(&curr);
+        if row_min > max_dist {
+            return over;
+        }
+        prev_prev.copy_from_slice(&prev);
+        prev.copy_from_slice(&curr);
     }
-    prev[m]
+    prev[m].min(over)
 }
 
 #[cfg(test)]
@@ -498,6 +721,10 @@ mod tests {
     fn unrelated_short_queries_stay_quiet() {
         assert!(resolve("fi").intents.is_empty());
         assert!(resolve("firefox").intents.is_empty());
+        assert!(resolve("plain").intents.is_empty());
+        assert!(resolve("train").intents.is_empty());
+        assert!(resolve("show").intents.is_empty());
+        assert!(resolve("main").intents.is_empty());
         assert!(suggest("xyzzy", &[]).is_none());
     }
 

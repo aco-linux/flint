@@ -31,6 +31,7 @@ mod mode;
 mod models;
 mod notes;
 mod ocr;
+mod omarchy;
 mod paths;
 mod pkg;
 mod placeholder;
@@ -66,9 +67,9 @@ use config::Settings;
 use mode::Mode;
 
 pub(crate) const APP_ID: &str = "dev.flint.launcher";
-pub(crate) const WINDOW_WIDTH: i32 = 980;
+pub(crate) const WINDOW_WIDTH: i32 = 820;
 pub(crate) const WINDOW_HEIGHT: i32 = 400;
-pub(crate) const WINDOW_HEIGHT_MAX: i32 = 900;
+pub(crate) const WINDOW_HEIGHT_MAX: i32 = 780;
 
 #[derive(Debug)]
 enum Cmd {
@@ -87,38 +88,34 @@ fn main() {
 
     register_cli(&app);
 
-    let clips = Rc::new(RefCell::new(clipboard::Store::load()));
-    let settings = Rc::new(RefCell::new(Settings::load()));
-    let shell: Rc<RefCell<Option<ui::Shell>>> = Rc::new(RefCell::new(None));
-    let hold: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
+    let shell = RefCell::new(None);
+    let hold = RefCell::new(None);
 
     app.connect_command_line(move |app, cmdline| {
         let cmd = parse_command_line(cmdline);
+        if matches!(cmd, Cmd::Quit) {
+            app.quit();
+            return 0.into();
+        }
         if shell.borrow().is_none() {
             paths::ensure();
             hypr::install_binds_snippet();
+            let clips = Rc::new(RefCell::new(clipboard::Store::load()));
+            let settings = Rc::new(RefCell::new(Settings::load()));
             clipboard::watch(clips.clone());
             std::thread::spawn(models::warm);
-            let catalog = Catalog::load(clips.clone(), settings.clone());
+            let catalog = Catalog::load(clips, settings);
             *shell.borrow_mut() = Some(ui::build(app, catalog));
         }
         if hold.borrow().is_none() {
             *hold.borrow_mut() = Some(app.hold());
         }
-        match cmd {
-            Cmd::Quit => {
-                app.quit();
-            }
-            other => {
-                if let Some(ui) = shell.borrow().as_ref() {
-                    match other {
-                        Cmd::Daemon => {}
-                        Cmd::Toggle => ui.toggle(),
-                        Cmd::Mode(mode) => ui.open(mode),
-                        Cmd::Prefs => ui.open_prefs(None),
-                        Cmd::Quit => {}
-                    }
-                }
+        if let Some(ui) = shell.borrow().as_ref() {
+            match cmd {
+                Cmd::Daemon | Cmd::Quit => {}
+                Cmd::Toggle => ui.toggle(),
+                Cmd::Mode(mode) => ui.open(mode),
+                Cmd::Prefs => ui.open_prefs(None),
             }
         }
         0.into()

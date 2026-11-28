@@ -410,9 +410,7 @@ fn rgb(hex: &str) -> Option<(u8, u8, u8)> {
 }
 
 fn command_exists(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
-        .unwrap_or(false)
+    crate::paths::which(bin)
 }
 
 #[cfg(test)]
